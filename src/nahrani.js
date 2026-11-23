@@ -1,5 +1,5 @@
 /* Nahrání proudu neznámé délky do R2 bez načtení celého souboru do paměti (limit Workeru 128 MB,
-   největší databáze účtu má přes 160 MB). R2 u streamu vyžaduje známou délku, proto po částech:
+   největší databáze na PLEGI mají gigabajty). R2 u streamu vyžaduje známou délku, proto po částech:
    multipart upload, kde všechny části kromě poslední musí mít stejnou velikost (min. 5 MiB).
    Menší soubor než jedna část jde obyčejným put(). Vrací počet nahraných bajtů. */
 

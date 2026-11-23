@@ -40,3 +40,24 @@ export function upozorneni(beh) {
     ].join('\n'),
   ];
 }
+
+const casPraha = (iso) =>
+  new Date(iso).toLocaleString('cs-CZ', { timeZone: 'Europe/Prague', day: 'numeric', month: 'numeric', hour: '2-digit', minute: '2-digit' });
+
+/* [předmět, text] e-mailu z ranní kontroly, když noční běh nedoběhl do konce. */
+export function nedobehl({ datum, posledniBeh, zpracovava }) {
+  return [
+    `Záloha DB ${datum}: noční běh nedoběhl`,
+    [
+      `Noční záloha D1 ${datum} nedoběhla do konce, takže nezapsala stav ani neposlala přehled.`,
+      zpracovava
+        ? `Cloudflare běh ukončil (limit Workeru) při záloze databáze ${zpracovava.db}, začala ${casPraha(zpracovava.od)}. ` +
+          'Databáze se zálohují od nejmenší, dnešní záloha tak chybí nejspíš jen jí a větším databázím.'
+        : 'Dnes žádný pokus nedoběhl do konce: cron neběží, nebo Cloudflare běh pokaždé ukončil.',
+      `Poslední dokončený běh: ${posledniBeh ? casPraha(posledniBeh) : 'žádný'}.`,
+      '',
+      'Podrobnosti jsou v logu workeru (dashboard → Workers & Pages → Logs) a v souborech _stav.json',
+      'a _prubeh.json v bucketu záloh. Ručně spustit lze POST /zalohovat (postup v README repozitáře).',
+    ].join('\n'),
+  ];
+}

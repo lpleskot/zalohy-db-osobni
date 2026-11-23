@@ -1,17 +1,23 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { env, createScheduledController } from 'cloudflare:test';
-import worker, { POSLEDNI_POKUS } from '../src/index.js';
-import { zalohujVse, STAV_KLIC } from '../src/zaloha.js';
+import worker, { POSLEDNI_POKUS, KONTROLA } from '../src/index.js';
+import { zalohujVse, STAV_KLIC, PRUBEH_KLIC } from '../src/zaloha.js';
 import { posunDen } from '../src/retence.js';
 import { VELIKOST_CASTI } from '../src/nahrani.js';
 
 const DNES = new Date('2026-09-27T00:17:00Z');
-const db = (name) => ({ uuid: `uuid-${name}`, name, file_size: 1000 });
+const db = (name, file_size = 1000) => ({ uuid: `uuid-${name}`, name, file_size });
+const K2_BI = 3_052_683_264; /* k2-bi-db v listopadu 2026 */
 
 /* Podvržené Cloudflare API, stažení exportu a Resend. `dumpy` a `chyby` podle názvu databáze.
    Export napoprvé hlásí „běží" a hotový je až při dotazu s bookmarkem (jako skutečné API),
-   s `hnedHotovo` hned napoprvé. */
-function falesnyUcet({ databaze = [], dumpy = {}, chyby = {}, dotazy = {}, hnedHotovo = false, vypisChyba } = {}) {
+   s `hnedHotovo` hned napoprvé. Export databáze z `bezKonce` nedoběhne nikdy, stažení dumpu
+   z `pomalyDump` se po prvním kusu zasekne, dokud ho volající nepřeruší. `priExportu(nazev)`
+   se zavolá na začátku každého exportu. */
+function falesnyUcet({
+  databaze = [], dumpy = {}, chyby = {}, dotazy = {}, hnedHotovo = false, vypisChyba,
+  bezKonce = [], pomalyDump = [], priExportu,
+} = {}) {
   const volani = { exporty: 0, dotazy: 0, emaily: [] };
   const ok = (result, navic = {}, status = 200) => Response.json({ success: true, errors: [], messages: [], result, ...navic }, { status });
   vi.spyOn(globalThis, 'fetch').mockImplementation(async (vstup, init = {}) => {
@@ -36,13 +42,24 @@ function falesnyUcet({ databaze = [], dumpy = {}, chyby = {}, dotazy = {}, hnedH
         volani.exporty++;
         const telo = JSON.parse(init.body);
         expect(telo.output_format).toBe('polling');
+        if (!telo.current_bookmark) await priExportu?.(nazev);
         if (chyby[nazev]) return ok({ type: 'export', at_bookmark: 'b1', status: 'error', error: chyby[nazev] });
-        if (!telo.current_bookmark && !hnedHotovo) return ok({ type: 'export', at_bookmark: 'b1', status: 'active', messages: [] }, {}, 202);
+        const bezi = ok({ type: 'export', at_bookmark: 'b1', status: 'active', messages: [] }, {}, 202);
+        if (bezKonce.includes(nazev) || (!telo.current_bookmark && !hnedHotovo)) return bezi;
         if (telo.current_bookmark) expect(telo.current_bookmark).toBe('b1');
         return ok({ type: 'export', at_bookmark: 'b1', status: 'complete', result: { filename: `${nazev}.sql`, signed_url: `https://export.test/${nazev}.sql` } });
       }
     }
-    if (url.hostname === 'export.test') return new Response(dumpy[url.pathname.slice(1, -4)]);
+    if (url.hostname === 'export.test') {
+      const nazev = url.pathname.slice(1, -4);
+      if (!pomalyDump.includes(nazev)) return new Response(dumpy[nazev]);
+      return new Response(new ReadableStream({
+        start(ovladac) {
+          ovladac.enqueue(new TextEncoder().encode('CREATE TABLE x(a);\n'));
+          init.signal?.addEventListener('abort', () => ovladac.error(init.signal.reason));
+        },
+      }));
+    }
     if (url.hostname === 'api.resend.com') {
       volani.emaily.push(JSON.parse(init.body));
       return Response.json({ id: 'email-1' });
@@ -68,6 +85,7 @@ async function rozbal(klic) {
   return new Uint8Array(await new Response(o.body.pipeThrough(new DecompressionStream('gzip'))).arrayBuffer());
 }
 const text = async (klic) => new TextDecoder().decode(await rozbal(klic));
+const json = async (klic) => (await env.ZALOHY.get(klic))?.json();
 
 const denne = (od, doDne) => {
   const data = [];
@@ -91,7 +109,7 @@ describe('záloha všech databází účtu', () => {
 
     expect(beh.vysledky.map((v) => v.ok)).toEqual([true, true]);
     expect(ucet.exporty).toBe(4); /* u každé: spuštění + jeden dotaz s bookmarkem */
-    expect(await klice()).toEqual(['_stav.json', 'awam-rezervace-db/2026-09-27.sql.gz', 'omega-web-db/2026-09-27.sql.gz']);
+    expect(await klice()).toEqual(['_prubeh.json', '_stav.json', 'awam-rezervace-db/2026-09-27.sql.gz', 'omega-web-db/2026-09-27.sql.gz']);
     expect(await text('awam-rezervace-db/2026-09-27.sql.gz')).toBe('CREATE TABLE a(x);\nINSERT INTO a VALUES(1);');
     expect(await text('omega-web-db/2026-09-27.sql.gz')).toBe('CREATE TABLE b(y);');
     expect((await env.ZALOHY.head('omega-web-db/2026-09-27.sql.gz')).httpMetadata.contentType).toBe('application/gzip');
@@ -99,9 +117,10 @@ describe('záloha všech databází účtu', () => {
     const stav = await (await env.ZALOHY.get(STAV_KLIC)).json();
     expect(stav.datum).toBe('2026-09-27');
     expect(stav.databaze).toEqual([
-      { db: 'awam-rezervace-db', posledni: '2026-09-27', velikostGz: expect.any(Number) },
-      { db: 'omega-web-db', posledni: '2026-09-27', velikostGz: expect.any(Number) },
+      { db: 'awam-rezervace-db', posledni: '2026-09-27', velikostGz: expect.any(Number), velikostDb: 1000 },
+      { db: 'omega-web-db', posledni: '2026-09-27', velikostGz: expect.any(Number), velikostDb: 1000 },
     ]);
+    expect(await json(PRUBEH_KLIC)).toEqual({ datum: '2026-09-27', preruseno: [] });
   });
 
   it('další pokus téhož dne už hotové zálohy nepřepisuje, ?znovu ano', async () => {
@@ -176,6 +195,90 @@ describe('záloha všech databází účtu', () => {
     const beh = await zalohujVse(env, { ted: DNES, pauzaMs: 0 });
     expect(beh.vysledky[0]).toEqual({ db: 'prazdna-db', ok: false, chyba: 'Export je prázdný.' });
     expect(await env.ZALOHY.head('prazdna-db/2026-09-27.sql.gz')).toBeNull();
+  });
+});
+
+describe('velké databáze a limity Cloudflare', () => {
+  it('databáze jdou od nejmenší, stav uvádí i jejich velikost', async () => {
+    falesnyUcet({
+      databaze: [db('k2-bi-db', K2_BI), db('awam-rezervace-db', 2_035_712), db('google-ads-db', 278_159_360)],
+      dumpy: { 'k2-bi-db': 'A', 'awam-rezervace-db': 'B', 'google-ads-db': 'C' },
+      hnedHotovo: true,
+    });
+    const beh = await zalohujVse(env, { ted: DNES, pauzaMs: 0 });
+    expect(beh.vysledky.map((v) => [v.db, v.ok])).toEqual([['awam-rezervace-db', true], ['google-ads-db', true], ['k2-bi-db', true]]);
+    expect(beh.stav.databaze.map((d) => [d.db, d.velikostDb])).toEqual([
+      ['awam-rezervace-db', 2_035_712], ['google-ads-db', 278_159_360], ['k2-bi-db', K2_BI],
+    ]);
+  });
+
+  it('před každou zálohou zapíše rozpracovanou databázi do _prubeh.json, na konci ji smaže', async () => {
+    const rozpracovane = [];
+    falesnyUcet({
+      databaze: [db('b-db', 2000), db('a-db', 1000)],
+      dumpy: { 'a-db': 'A', 'b-db': 'B' },
+      hnedHotovo: true,
+      priExportu: async () => rozpracovane.push((await json(PRUBEH_KLIC)).zpracovava),
+    });
+    await zalohujVse(env, { ted: DNES, pauzaMs: 0 });
+    expect(rozpracovane).toEqual([{ db: 'a-db', od: expect.any(String) }, { db: 'b-db', od: expect.any(String) }]);
+    expect(await json(PRUBEH_KLIC)).toEqual({ datum: '2026-09-27', preruseno: [] });
+  });
+
+  it('export, který nedoběhne do limitu běhu, se přeruší a běh stihne zapsat stav', async () => {
+    falesnyUcet({ databaze: [db('k2-bi-db', K2_BI), db('a-db')], dumpy: { 'a-db': 'SQL' }, bezKonce: ['k2-bi-db'] });
+    const beh = await zalohujVse(env, { ted: DNES, pauzaMs: 5, casMs: 300 });
+    expect(beh.vysledky[0]).toMatchObject({ db: 'a-db', ok: true });
+    expect(beh.vysledky[1]).toEqual({
+      db: 'k2-bi-db', ok: false, chyba: expect.stringMatching(/^Záloha nedoběhla do limitu běhu \(\d+ min\) a přerušila se\. Databáze má 3,05 GB\.$/),
+    });
+    expect((await json(STAV_KLIC)).databaze[1]).toMatchObject({ db: 'k2-bi-db', posledni: null, chyba: beh.vysledky[1].chyba });
+    expect(await json(PRUBEH_KLIC)).toEqual({ datum: '2026-09-27', preruseno: [] });
+  });
+
+  it('stažení exportu se s koncem běhu přeruší a v R2 po něm nic nezůstane', async () => {
+    falesnyUcet({ databaze: [db('k2-tas-db', 1_159_237_632), db('a-db')], dumpy: { 'a-db': 'SQL' }, pomalyDump: ['k2-tas-db'], hnedHotovo: true });
+    const beh = await zalohujVse(env, { ted: DNES, pauzaMs: 0, casMs: 300 });
+    expect(beh.vysledky[1]).toMatchObject({ db: 'k2-tas-db', ok: false, chyba: expect.stringMatching(/^Záloha nedoběhla do limitu běhu .* Databáze má 1,16 GB\.$/) });
+    expect(await klice()).toEqual(['_prubeh.json', '_stav.json', 'a-db/2026-09-27.sql.gz']);
+  });
+
+  it('po limitu běhu se další záloha nezačne', async () => {
+    const ucet = falesnyUcet({ databaze: [db('a-db', 1), db('b-db', 2)], dumpy: { 'b-db': 'SQL' }, bezKonce: ['a-db'] });
+    const beh = await zalohujVse(env, { ted: DNES, pauzaMs: 5, casMs: 200 });
+    expect(beh.vysledky[1]).toEqual({ db: 'b-db', ok: false, chyba: 'Nestihlo se v tomto běhu, zkusí se v dalším.' });
+    expect(ucet.exporty).toBeGreaterThan(1);
+    expect(await env.ZALOHY.head('b-db/2026-09-27.sql.gz')).toBeNull();
+  });
+
+  it('databázi, při které Cloudflare ukončil předchozí pokus, další pokusy ten den vynechají', async () => {
+    /* běh v 0:17 skončil uprostřed k2-bi-db: zůstal po něm jen _prubeh.json */
+    await env.ZALOHY.put(PRUBEH_KLIC, JSON.stringify({ datum: '2026-09-27', preruseno: [], zpracovava: { db: 'k2-bi-db', od: '2026-09-27T00:24:00Z' } }));
+    const ucet = falesnyUcet({ databaze: [db('k2-bi-db', K2_BI), db('a-db')], dumpy: { 'a-db': 'A', 'k2-bi-db': 'K' }, hnedHotovo: true });
+
+    const druhy = await zalohujVse(env, { ted: new Date('2026-09-27T01:17:00Z'), pauzaMs: 0 });
+    expect(druhy.vysledky).toEqual([
+      expect.objectContaining({ db: 'a-db', ok: true }),
+      { db: 'k2-bi-db', ok: false, chyba: expect.stringMatching(/^Při záloze této databáze dnes už Cloudflare ukončil běh .* Databáze má 3,05 GB\.$/) },
+    ]);
+    expect(ucet.exporty).toBe(1);
+    expect(await json(PRUBEH_KLIC)).toEqual({ datum: '2026-09-27', preruseno: ['k2-bi-db'] });
+
+    await zalohujVse(env, { ted: new Date('2026-09-27T02:17:00Z'), pauzaMs: 0 });
+    expect(ucet.exporty).toBe(1); /* ani poslední pokus ji nezkouší */
+    await zalohujVse(env, { ted: new Date('2026-09-27T02:17:00Z'), pauzaMs: 0, znovu: true });
+    expect(ucet.exporty).toBe(3); /* ruční ?znovu=1 ano */
+    const zitra = await zalohujVse(env, { ted: new Date('2026-09-28T00:17:00Z'), pauzaMs: 0 });
+    expect(zitra.vysledky.map((v) => v.ok)).toEqual([true, true]); /* další den znovu */
+  });
+
+  it('?db= zálohuje jen vyjmenované databáze, stav je dál za všechny', async () => {
+    const ucet = falesnyUcet({ databaze: [db('a-db'), db('b-db')], dumpy: { 'a-db': 'A', 'b-db': 'B' }, hnedHotovo: true });
+    const beh = await zalohujVse(env, { ted: DNES, pauzaMs: 0, jen: ['b-db'] });
+    expect(beh.vysledky.map((v) => v.db)).toEqual(['b-db']);
+    expect(ucet.exporty).toBe(1);
+    expect(beh.stav.databaze.map((d) => [d.db, d.posledni])).toEqual([['a-db', null], ['b-db', '2026-09-27']]);
+    await expect(zalohujVse(env, { ted: DNES, pauzaMs: 0, jen: ['b-db', 'preklep-db'] })).rejects.toThrow('Na účtu není databáze preklep-db.');
   });
 });
 
@@ -340,6 +443,38 @@ describe('noční cron a upozornění', () => {
     expect(ucet.emaily).toHaveLength(1);
     expect(ucet.emaily[0].subject).toBe('Záloha DB neproběhla');
     expect(ucet.emaily[0].text).toContain('Authentication error');
+    /* ranní kontrola stejnou chybu podruhé neposílá */
+    await worker.scheduled(cron(KONTROLA, '2026-09-27T03:47:00Z'), env);
+    expect(ucet.emaily).toHaveLength(1);
+  });
+
+  it('ranní kontrola mlčí, když noční běh doběhl (i s chybami, ty poslal poslední pokus)', async () => {
+    const ucet = falesnyUcet({ databaze: [db('ok-db'), db('rozbita-db')], dumpy: { 'ok-db': 'SQL' }, chyby: { 'rozbita-db': 'X' }, hnedHotovo: true });
+    await worker.scheduled(cron(POSLEDNI_POKUS, '2026-09-27T02:17:00Z'), env);
+    expect(ucet.emaily).toHaveLength(1);
+    await worker.scheduled(cron(KONTROLA, '2026-09-27T03:47:00Z'), env);
+    expect(ucet.emaily).toHaveLength(1);
+  });
+
+  it('ranní kontrola pošle e-mail, když Cloudflare ukončil poslední pokus uprostřed zálohy', async () => {
+    const ucet = falesnyUcet({ databaze: [db('a-db')], dumpy: { 'a-db': 'SQL' }, hnedHotovo: true });
+    await worker.scheduled(cron('17 0 * * *', '2026-09-27T00:17:00Z'), env);
+    /* poslední pokus skončil uprostřed k2-bi-db, po kontrole a e-mailu nic nezapsal */
+    await env.ZALOHY.put(PRUBEH_KLIC, JSON.stringify({ datum: '2026-09-27', preruseno: [], zpracovava: { db: 'k2-bi-db', od: '2026-09-27T02:18:00Z' } }));
+    await worker.scheduled(cron(KONTROLA, '2026-09-27T03:47:00Z'), env);
+    expect(ucet.emaily).toHaveLength(1);
+    expect(ucet.emaily[0].subject).toBe('Záloha DB 2026-09-27: noční běh nedoběhl');
+    expect(ucet.emaily[0].text).toContain('při záloze databáze k2-bi-db, začala 27. 9. 04:18');
+    expect(ucet.emaily[0].text).toMatch(/Poslední dokončený běh: \d+\. \d+\. \d\d:\d\d\./);
+  });
+
+  it('ranní kontrola pošle e-mail, když dnes žádný běh nedoběhl', async () => {
+    const ucet = falesnyUcet({ databaze: [db('a-db')], dumpy: { 'a-db': 'SQL' }, hnedHotovo: true });
+    await worker.scheduled(cron('17 0 * * *', '2026-09-26T00:17:00Z'), env);
+    await worker.scheduled(cron(KONTROLA, '2026-09-27T03:47:00Z'), env);
+    expect(ucet.emaily).toHaveLength(1);
+    expect(ucet.emaily[0].subject).toBe('Záloha DB 2026-09-27: noční běh nedoběhl');
+    expect(ucet.emaily[0].text).toContain('Dnes žádný pokus nedoběhl do konce');
   });
 });
 
@@ -383,6 +518,28 @@ describe('správa přes HTTP', () => {
     const r = await zavolej('/stav', { token: 'test-sprava', prostredi: bez });
     expect(r.status).toBe(503);
     expect(r.telo).toMatchObject({ ok: false, chybiNastaveni: ['CF_API_TOKEN', 'RESEND_API_KEY'] });
+  });
+
+  it('GET /stav ukáže běh, který Cloudflare ukončil uprostřed zálohy, ale ne běžící zálohu', async () => {
+    falesnyUcet({ databaze: [db('a-db')], dumpy: { 'a-db': 'SQL' }, hnedHotovo: true });
+    await zalohujVse(env, { pauzaMs: 0 });
+    const zpracovava = (pred) => env.ZALOHY.put(PRUBEH_KLIC, JSON.stringify({
+      datum: 'x', preruseno: [], zpracovava: { db: 'k2-bi-db', od: new Date(Date.now() - pred).toISOString() },
+    }));
+    await zpracovava(60_000);
+    expect(await zavolej('/stav', { token: 'test-sprava' })).toMatchObject({ status: 200, telo: { ok: true } });
+    await zpracovava(3600_000);
+    const r = await zavolej('/stav', { token: 'test-sprava' });
+    expect(r.status).toBe(503);
+    expect(r.telo).toMatchObject({ ok: false, problemy: [], nedobehl: { db: 'k2-bi-db' } });
+  });
+
+  it('POST /zalohovat?db= zálohuje jen vyjmenované databáze', async () => {
+    falesnyUcet({ databaze: [db('a-db'), db('b-db')], dumpy: { 'a-db': 'A', 'b-db': 'B' }, hnedHotovo: true });
+    let r = await zavolej('/zalohovat?db=b-db', { method: 'POST', token: 'test-sprava' });
+    expect(r.telo.vysledky).toEqual([expect.objectContaining({ db: 'b-db', ok: true })]);
+    r = await zavolej('/zalohovat?db=preklep-db', { method: 'POST', token: 'test-sprava' });
+    expect(r).toEqual({ status: 500, telo: { error: 'Na účtu není databáze preklep-db.' } });
   });
 
   it('POST /test-email pošle zkušební e-mail', async () => {

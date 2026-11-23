@@ -7,11 +7,27 @@ import { sqlDotazy, proudZTextu } from './dotazy.js';
 
 const API = 'https://api.cloudflare.com/client/v4';
 export const STAV_KLIC = '_stav.json';
+/* Průběh dnešních pokusů: kterou databázi běh právě zálohuje a při kterých dnes skončil. Běh,
+   který Cloudflare ukončí (limit času, CPU nebo paměti), nestihne zapsat stav ani poslat e-mail,
+   tenhle soubor po něm ale zůstane (k2-bi-db přes 3 GB, listopad 2026). */
+export const PRUBEH_KLIC = '_prubeh.json';
+/* Cron smí běžet 15 min, pak ho Cloudflare bez varování ukončí. Záloha, která do té doby
+   nedoběhne, se proto přeruší sama a běh stihne zapsat stav a poslat e-mail. */
+const CAS_BEHU_MS = 14 * 60_000;
+/* U chyby velké databáze se připíše i její velikost — příčinou bývá ona. */
+const VELKA_DB = 1e9;
+const PRERUSENO = 'Při záloze této databáze dnes už Cloudflare ukončil běh (limit Workeru), dnes se proto znovu nezkouší.';
 /* Jen soubory záloh — cokoliv jiného ve složce retence nechá být. Nekomprimované .sql jsou
    starší zálohy osobního účtu (dřív je dělal worker todo); retence na ně navazuje. */
 const ZALOHA = /^(.+)\/(\d{4}-\d{2}-\d{2})\.sql(\.gz)?$/;
 
-async function cfApi(env, cesta, telo) {
+/* Signál jednoho volání: vyprší po `ms`, nebo dřív s koncem běhu. */
+const sLimitem = (konecBehu, ms) => (konecBehu ? AbortSignal.any([konecBehu, AbortSignal.timeout(ms)]) : AbortSignal.timeout(ms));
+
+const sVelikosti = (chyba, db) =>
+  db.file_size >= VELKA_DB ? `${chyba} Databáze má ${(db.file_size / 1e9).toFixed(2).replace('.', ',')} GB.` : chyba;
+
+async function cfApi(env, cesta, telo, konecBehu) {
   const res = await fetch(`${API}/accounts/${env.CF_ACCOUNT_ID}${cesta}`, {
     method: telo === undefined ? 'GET' : 'POST',
     headers: {
@@ -20,7 +36,7 @@ async function cfApi(env, cesta, telo) {
     },
     body: telo === undefined ? undefined : JSON.stringify(telo),
     /* zaseknuté API nesmí držet běh až do limitu cronu */
-    signal: AbortSignal.timeout(30_000),
+    signal: sLimitem(konecBehu, 30_000),
   });
   const data = await res.json().catch(() => null);
   if (!res.ok || !data?.success) {
@@ -41,11 +57,11 @@ export async function seznamDatabazi(env) {
 /* Export běží na straně D1 a databáze po tu dobu neodpovídá na dotazy — proto v noci a jedna
    po druhé. Dokud export průběžně nedotazujeme, sám se zruší, takže se čeká tady, ne v dalším
    běhu. Vrací odkaz ke stažení SQL (platí hodinu). */
-async function exportuj(env, uuid, { pauzaMs = 1000, maxMs = 10 * 60_000 } = {}) {
+async function exportuj(env, uuid, { pauzaMs = 1000, maxMs = 10 * 60_000, konecBehu } = {}) {
   const konec = Date.now() + maxMs;
   let telo = { output_format: 'polling' };
   for (;;) {
-    const { result: r } = await cfApi(env, `/d1/database/${uuid}/export`, telo);
+    const { result: r } = await cfApi(env, `/d1/database/${uuid}/export`, telo, konecBehu);
     const odkaz = r?.result?.signed_url ?? r?.signed_url;
     if (odkaz) return odkaz;
     if (r?.status === 'error' || r?.error) throw new Error(`Export selhal: ${r.error ?? 'bez popisu'}`);
@@ -54,18 +70,19 @@ async function exportuj(env, uuid, { pauzaMs = 1000, maxMs = 10 * 60_000 } = {})
     if (Date.now() > konec) throw new Error(`Export nedoběhl do ${Math.round(maxMs / 60_000)} min.`);
     telo = { output_format: 'polling', current_bookmark: r.at_bookmark };
     await new Promise((hotovo) => setTimeout(hotovo, pauzaMs));
+    konecBehu?.throwIfAborted();
   }
 }
 
 /* Jeden dotaz přes API (/query); vrací řádky jako objekty. */
-async function cfDotaz(env, uuid, sql, params = []) {
-  const { result } = await cfApi(env, `/d1/database/${uuid}/query`, { sql, params });
+async function cfDotaz(env, uuid, sql, params = [], konecBehu) {
+  const { result } = await cfApi(env, `/d1/database/${uuid}/query`, { sql, params }, konecBehu);
   return result?.[0]?.results ?? [];
 }
 
 async function stahniExport(env, uuid, moznosti) {
   const odkaz = await exportuj(env, uuid, moznosti);
-  const dump = await fetch(odkaz, { signal: AbortSignal.timeout(10 * 60_000) });
+  const dump = await fetch(odkaz, { signal: sLimitem(moznosti.konecBehu, 10 * 60_000) });
   if (!dump.ok || !dump.body) throw new Error(`Stažení exportu selhalo (HTTP ${dump.status}).`);
   return dump.body;
 }
@@ -73,7 +90,7 @@ async function stahniExport(env, uuid, moznosti) {
 /* Databázi s virtuální tabulkou (fulltext FTS5) D1 export odmítne celou — ta se zálohuje
    dotazy (src/dotazy.js). Ostatní exportem, ten je rychlejší a je to snímek jednoho okamžiku. */
 async function zalohujDatabazi(env, db, klic, moznosti) {
-  const dotaz = (sql, params) => cfDotaz(env, db.uuid, sql, params);
+  const dotaz = (sql, params) => cfDotaz(env, db.uuid, sql, params, moznosti.konecBehu);
   const seznam = await dotaz('PRAGMA table_list');
   const dotazy = seznam.some((t) => t.type === 'virtual');
   const zdroj = dotazy ? proudZTextu(sqlDotazy(dotaz, seznam)) : await stahniExport(env, db.uuid, moznosti);
@@ -129,64 +146,121 @@ async function ulozStav(env, dnes, databaze, vysledky) {
         db: db.name,
         posledni: p?.datum ?? null,
         velikostGz: p?.velikost ?? null,
+        velikostDb: db.file_size ?? null,
         ...(v && !v.ok && { chyba: v.chyba }),
       };
     }),
   };
-  await env.ZALOHY.put(STAV_KLIC, JSON.stringify(stav, null, 2), { httpMetadata: { contentType: 'application/json' } });
+  await ulozJson(env, STAV_KLIC, stav);
   return stav;
 }
 
-/* `znovu` přepíše i dnešní zálohy, které už existují (ruční spuštění). Po `limitMs` se další
-   export nezačne — cron má limit 15 min a zbytek dorovná další noční pokus. */
-export async function zalohujVse(env, { ted = new Date(), znovu = false, pauzaMs, limitMs = 12 * 60_000 } = {}) {
-  if (!env.CF_API_TOKEN || !env.CF_ACCOUNT_ID) throw new Error('Chybí CF_API_TOKEN (secret) nebo CF_ACCOUNT_ID (var).');
-  const zacatek = Date.now();
-  const dnes = datumPraha(ted);
-  const databaze = await seznamDatabazi(env);
-  const vysledky = [];
-  for (const db of databaze) {
-    const klic = `${db.name}/${dnes}.sql.gz`;
-    if (!znovu && (await env.ZALOHY.head(klic))) {
-      vysledky.push({ db: db.name, ok: true, uzBylo: true });
-      continue;
-    }
-    if (Date.now() - zacatek > limitMs) {
-      vysledky.push({ db: db.name, ok: false, chyba: 'Nestihlo se v tomto běhu, zkusí se v dalším.' });
-      continue;
-    }
-    try {
-      const zaloha = await zalohujDatabazi(env, db, klic, { pauzaMs });
-      const smazano = await uklid(env, db.name, dnes);
-      vysledky.push({ db: db.name, ok: true, klic, ...zaloha, smazano });
-    } catch (err) {
-      vysledky.push({ db: db.name, ok: false, chyba: String(err?.message ?? err) });
-    }
-  }
-  const stav = await ulozStav(env, dnes, databaze, vysledky);
-  return { datum: dnes, databazi: databaze.length, vysledky, stav };
-}
-
-export async function nactiStav(env) {
+async function nactiJson(env, klic) {
   try {
-    return (await (await env.ZALOHY.get(STAV_KLIC))?.json()) ?? null;
+    return (await (await env.ZALOHY.get(klic))?.json()) ?? null;
   } catch {
     return null;
   }
 }
 
-/* Stav pro monitoring (status.plegi.cz): v pořádku, když poslední běh není starší než 26 h
-   a každá databáze má zálohu nejpozději ze včerejška (pražské datum). */
-export function vyhodnotStav(stav, ted = new Date()) {
-  if (!stav?.cas) return { ok: false, cronNebezi: true, posledniBeh: null, databazi: 0, problemy: [] };
+function ulozJson(env, klic, data) {
+  return env.ZALOHY.put(klic, JSON.stringify(data, null, 2), { httpMetadata: { contentType: 'application/json' } });
+}
+
+export const nactiStav = (env) => nactiJson(env, STAV_KLIC);
+export const nactiPrubeh = (env) => nactiJson(env, PRUBEH_KLIC);
+
+/* Dnešní průběh: databáze, při kterých dnes Cloudflare ukončil běh. Zůstalo-li po předchozím
+   pokusu `zpracovava`, skončil uprostřed téhle databáze. */
+function dnesniPrubeh(ulozeny, dnes) {
+  if (ulozeny?.datum !== dnes) return { datum: dnes, preruseno: [] };
+  const preruseno = [...(ulozeny.preruseno ?? [])];
+  const db = ulozeny.zpracovava?.db;
+  if (db && !preruseno.includes(db)) preruseno.push(db);
+  return { datum: dnes, preruseno };
+}
+
+/* Celý běh selhal (např. neplatný token) a e-mail poslal poslední pokus sám — ranní kontrola
+   ho pak už neopakuje. */
+export async function zapisChybuBehu(env, ted, chyba) {
+  const dnes = datumPraha(ted);
+  await ulozJson(env, PRUBEH_KLIC, { ...dnesniPrubeh(await nactiPrubeh(env), dnes), chyba });
+}
+
+/* `znovu` přepíše i dnešní zálohy, které už existují (ruční spuštění), `jen` zálohuje jen
+   vyjmenované databáze. Databáze jdou od nejmenší, takže velká databáze, která se do běhu
+   nevejde, nezdrží ostatní. Po `limitMs` se další záloha nezačne a rozpracovaná se po `casMs`
+   přeruší (cron má limit 15 min) — zbytek dorovná další noční pokus. */
+export async function zalohujVse(env, { ted = new Date(), znovu = false, jen, pauzaMs, limitMs = 12 * 60_000, casMs = CAS_BEHU_MS } = {}) {
+  if (!env.CF_API_TOKEN || !env.CF_ACCOUNT_ID) throw new Error('Chybí CF_API_TOKEN (secret) nebo CF_ACCOUNT_ID (var).');
+  const zacatek = Date.now();
+  const konecBehu = AbortSignal.timeout(casMs);
+  const dnes = datumPraha(ted);
+  const databaze = (await seznamDatabazi(env)).sort((a, b) => (a.file_size ?? 0) - (b.file_size ?? 0));
+  const nezname = (jen ?? []).filter((nazev) => !databaze.some((db) => db.name === nazev));
+  if (nezname.length) throw new Error(`Na účtu není databáze ${nezname.join(', ')}.`);
+  const prubeh = dnesniPrubeh(await nactiPrubeh(env), dnes);
+  const vysledky = [];
+  for (const db of jen ? databaze.filter((d) => jen.includes(d.name)) : databaze) {
+    const klic = `${db.name}/${dnes}.sql.gz`;
+    if (!znovu && (await env.ZALOHY.head(klic))) {
+      vysledky.push({ db: db.name, ok: true, uzBylo: true });
+      continue;
+    }
+    if (!znovu && prubeh.preruseno.includes(db.name)) {
+      vysledky.push({ db: db.name, ok: false, chyba: sVelikosti(PRERUSENO, db) });
+      continue;
+    }
+    if (konecBehu.aborted || Date.now() - zacatek > limitMs) {
+      vysledky.push({ db: db.name, ok: false, chyba: 'Nestihlo se v tomto běhu, zkusí se v dalším.' });
+      continue;
+    }
+    await ulozJson(env, PRUBEH_KLIC, { ...prubeh, zpracovava: { db: db.name, od: new Date().toISOString() } });
+    try {
+      const zaloha = await zalohujDatabazi(env, db, klic, { pauzaMs, konecBehu });
+      const smazano = await uklid(env, db.name, dnes);
+      vysledky.push({ db: db.name, ok: true, klic, ...zaloha, smazano });
+    } catch (err) {
+      const chyba = konecBehu.aborted
+        ? `Záloha nedoběhla do limitu běhu (${Math.round(casMs / 60_000)} min) a přerušila se.`
+        : String(err?.message ?? err);
+      vysledky.push({ db: db.name, ok: false, chyba: sVelikosti(chyba, db) });
+    }
+  }
+  await ulozJson(env, PRUBEH_KLIC, prubeh);
+  const stav = await ulozStav(env, dnes, databaze, vysledky);
+  return { datum: dnes, databazi: databaze.length, vysledky, stav };
+}
+
+/* Stav pro monitoring (status.plegi.cz): v pořádku, když poslední běh není starší než 26 h,
+   každá databáze má zálohu nejpozději ze včerejška (pražské datum) a žádný běh neskončil
+   uprostřed zálohy (`nedobehl`: Cloudflare ho ukončil dřív, než zapsal stav). */
+export function vyhodnotStav(stav, ted = new Date(), prubeh = null) {
+  const od = prubeh?.zpracovava?.od;
+  /* běh trvá nejvýš 15 min, rozpracovaná záloha starší než 20 min znamená ukončený běh */
+  const nedobehl = od && ted.getTime() - Date.parse(od) > 20 * 60_000 ? { nedobehl: prubeh.zpracovava } : {};
+  if (!stav?.cas) return { ok: false, cronNebezi: true, posledniBeh: null, databazi: 0, problemy: [], ...nedobehl };
   const cronNebezi = ted.getTime() - new Date(stav.cas).getTime() > 26 * 3600_000;
   const vcera = posunDen(datumPraha(ted), -1);
   const problemy = (stav.databaze ?? []).filter((d) => !d.posledni || d.posledni < vcera);
   return {
-    ok: !cronNebezi && !problemy.length,
+    ok: !cronNebezi && !problemy.length && !nedobehl.nedobehl,
     cronNebezi,
     posledniBeh: stav.cas,
     databazi: stav.databaze?.length ?? 0,
     problemy,
+    ...nedobehl,
   };
+}
+
+/* Ranní kontrola po nočních pokusech. Běh, který Cloudflare ukončil, sám nic nepošle — pozná
+   se podle toho, že dnes žádný běh nezapsal stav, nebo že poslední skončil uprostřed zálohy.
+   Vrací podklad pro e-mail, když je problém, jinak null. */
+export async function kontrolaBehu(env, ted = new Date()) {
+  const dnes = datumPraha(ted);
+  const [stav, prubeh] = await Promise.all([nactiStav(env), nactiPrubeh(env)]);
+  const dnesni = prubeh?.datum === dnes ? prubeh : null;
+  const zpracovava = dnesni?.zpracovava ?? null;
+  if (!zpracovava && (stav?.datum === dnes || dnesni?.chyba)) return null;
+  return { datum: dnes, posledniBeh: stav?.cas ?? null, zpracovava };
 }

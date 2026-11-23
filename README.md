@@ -11,6 +11,7 @@ přes Cloudflare API načte seznam všech databází na účtu a každou vyexpor
 ```
 d1-zalohy/                         bucket (EEUR)
   _stav.json                       poslední běh a poslední záloha každé databáze
+  _prubeh.json                     průběh dnešních pokusů (pro ranní kontrolu)
   awam-rezervace-db/
     2026-03-31.sql.gz … 2026-08-31.sql.gz   konec každého ze 6 uplynulých měsíců
     2026-09-21.sql.gz … 2026-09-27.sql.gz   posledních 7 dní
@@ -32,16 +33,27 @@ d1-zalohy/                         bucket (EEUR)
 
 - Cron **0:17, 1:17 a 2:17 UTC** (v Praze 2:17–4:17 v létě, 1:17–3:17 v zimě). První pokus
   zálohuje všechno, další dva jen dorovnají, co chybí.
+- Databáze jdou **od nejmenší po největší**, takže velká databáze nezdrží zálohu ostatních.
+- Cron smí běžet 15 minut, pak ho Cloudflare bez varování ukončí. Záloha, která do **14 minut**
+  od začátku běhu nedoběhne, se proto přeruší sama a běh stihne zapsat stav i poslat e-mail.
+  Po 12 minutách se další záloha už nezačne, zbytek dorovná další pokus.
+- Kdyby Cloudflare běh přesto ukončil (limit CPU nebo paměti), zůstane v `_prubeh.json`
+  databáze, při které skončil. Další pokusy ji ten den vynechají, aby doběhly ostatní.
 - Po posledním pokusu přijde **e-mail** na `EMAIL_TO`, když některé databázi dnešní záloha chybí
   nebo když selhal celý běh (např. neplatný token). Když je vše v pořádku, e-mail nechodí.
+- **Ranní kontrola ve 3:47 UTC** (v Praze 5:47 v létě, 4:47 v zimě) pošle e-mail „noční běh
+  nedoběhl“, když dnes žádný pokus nedoběhl do konce, nebo poslední skončil uprostřed zálohy.
+  Běh ukončený Cloudflarem sám nic nepošle (na PLEGI tak 23. 11. 2026 potichu nedoběhla záloha kvůli k2-bi-db s 3 GB).
 - `_stav.json` v bucketu a `GET /stav` (pro monitoring, např. status.plegi.cz): `ok`, čas
   posledního běhu a databáze bez zálohy ze dneška nebo včerejška; při problému HTTP 503.
-  Chybějící secret `CF_API_TOKEN` nebo `RESEND_API_KEY` ukáže jako `chybiNastaveni`
-  (bez nich se nezálohuje, nebo nepřijde e-mail o chybě).
+  `nedobehl` je běh, který Cloudflare ukončil uprostřed zálohy. Chybějící secret
+  `CF_API_TOKEN` nebo `RESEND_API_KEY` ukáže jako `chybiNastaveni` (bez nich se nezálohuje,
+  nebo nepřijde e-mail o chybě). U každé databáze je v `_stav.json` i její velikost v D1
+  (`velikostDb`, bajty).
 - Logy: dashboard → Workers & Pages → zalohy-db-osobni → Logs.
-- Během exportu databáze **neodpovídá na dotazy**, u malých databází jde o vteřiny. Proto se
-  zálohuje v noci, jedna databáze po druhé a v minutě :17, mimo crony projektů spouštěné
-  každých 5 minut.
+- Během exportu databáze **neodpovídá na dotazy**, u malých databází jde o vteřiny, u databází
+  s gigabajty o minuty. Proto se zálohuje v noci, jedna databáze po druhé a v minutě :17, mimo
+  crony projektů spouštěné každých 5 minut.
 - D1 neumí exportovat databázi s virtuální tabulkou (fulltext FTS5).
   Takovou databázi worker pozná (`PRAGMA table_list`) a zazálohuje ji **dotazy přes API**:
   schéma a data po stránkách, stejné SQL jako `sqlite3 .dump`. Fulltext se v záloze založí
@@ -80,7 +92,9 @@ curl -X POST -H "Authorization: Bearer $T" $URL/zalohovat    # záloha hned, če
 curl -H "Authorization: Bearer $T" $URL/stav                 # {"ok":true, …}
 ```
 
-`POST /zalohovat?znovu=1` přepíše i dnešní zálohy. Token jde místo hlavičky poslat i jako
+`POST /zalohovat?znovu=1` přepíše i dnešní zálohy. `POST /zalohovat?db=awam-rezervace-db&znovu=1`
+zazálohuje hned jen vyjmenované databáze (víc oddělit čárkou), třeba před riskantní migrací.
+Ruční záloha má stejný limit 14 minut jako noční běh. Token jde místo hlavičky poslat i jako
 `?token=`, to se hodí pro monitoring. Pak v R2 zkontrolovat složky a `_stav.json`.
 
 ## Obnova
@@ -118,8 +132,9 @@ npm install
 npm test   # vitest ve workerd s lokálním R2; Cloudflare API, export i Resend jsou podvržené
 ```
 
-- `src/index.js`: cron (tři pokusy, e-mail po posledním) a správa přes HTTP
-- `src/zaloha.js`: výpis databází, export s průběžným dotazováním, uložení, retence, `_stav.json`
+- `src/index.js`: cron (tři pokusy, e-mail po posledním, ranní kontrola) a správa přes HTTP
+- `src/zaloha.js`: výpis databází (od nejmenší), export s průběžným dotazováním, limit běhu,
+  uložení, retence, `_stav.json` a `_prubeh.json`
 - `src/dotazy.js`: záloha dotazy pro databáze s virtuální tabulkou, kterou D1 export neumí
 - `src/nahrani.js`: gzip proud do R2 po částech (multipart), bez načtení do paměti
 - `src/retence.js`: co smazat, pražské datum

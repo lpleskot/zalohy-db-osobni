@@ -12,12 +12,13 @@ preview_urls = false
 
 # Tři noční pokusy v UTC (v Praze 2:17–4:17 v létě, 1:17–3:17 v zimě). První zálohuje vše,
 # další dva jen dorovnají, co chybí. Po posledním pokusu (POSLEDNI_POKUS v src/index.js)
-# přijde e-mail, když některé databázi dnešní záloha pořád chybí. Při změně časů upravit i tam.
+# přijde e-mail, když některé databázi dnešní záloha pořád chybí. Ve 3:47 ranní kontrola
+# (KONTROLA): e-mail, když noční běh nedoběhl do konce. Při změně časů upravit i tam.
 [triggers]
-crons = ["17 0 * * *", "17 1 * * *", "17 2 * * *"]
+crons = ["17 0 * * *", "17 1 * * *", "17 2 * * *", "47 3 * * *"]
 
-# Ruční POST /zalohovat přes HTTP má jinak jen 30 s CPU a gzip největší databáze (na PLEGI přes 160 MB)
-# se do toho nemusí vejít. Čekání na export a stahování se do CPU nepočítá.
+# Ruční POST /zalohovat přes HTTP má jinak jen 30 s CPU a gzip největších databází (na PLEGI
+# i přes 1 GB) se do toho nevejde. Čekání na export a stahování se do CPU nepočítá.
 [limits]
 cpu_ms = 300000
 
