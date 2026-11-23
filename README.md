@@ -34,13 +34,15 @@ d1-zalohy/                         bucket (EEUR)
 - Cron **0:17, 1:17 a 2:17 UTC** (v Praze 2:17–4:17 v létě, 1:17–3:17 v zimě). První pokus
   zálohuje všechno, další dva jen dorovnají, co chybí.
 - Databáze jdou **od nejmenší po největší**, takže velká databáze nezdrží zálohu ostatních.
+  Databáze s částečnou zálohou jdou první, jejich záloha je malá.
 - Cron smí běžet 15 minut, pak ho Cloudflare bez varování ukončí. Záloha, která do **14 minut**
   od začátku běhu nedoběhne, se proto přeruší sama a běh stihne zapsat stav i poslat e-mail.
   Po 12 minutách se další záloha už nezačne, zbytek dorovná další pokus.
 - Kdyby Cloudflare běh přesto ukončil (limit CPU nebo paměti), zůstane v `_prubeh.json`
   databáze, při které skončil. Další pokusy ji ten den vynechají, aby doběhly ostatní.
-- Po posledním pokusu přijde **e-mail** na `EMAIL_TO`, když některé databázi dnešní záloha chybí
-  nebo když selhal celý běh (např. neplatný token). Když je vše v pořádku, e-mail nechodí.
+- Po posledním pokusu přijde **e-mail** na `EMAIL_TO`, když některé databázi dnešní záloha chybí,
+  když selhal celý běh (např. neplatný token), nebo když částečná záloha přerostla svůj limit.
+  Když je vše v pořádku, e-mail nechodí.
 - **Ranní kontrola ve 3:47 UTC** (v Praze 5:47 v létě, 4:47 v zimě) pošle e-mail „noční běh
   nedoběhl“, když dnes žádný pokus nedoběhl do konce, nebo poslední skončil uprostřed zálohy.
   Běh ukončený Cloudflarem sám nic nepošle (na PLEGI tak 23. 11. 2026 potichu nedoběhla záloha kvůli k2-bi-db s 3 GB).
@@ -49,7 +51,7 @@ d1-zalohy/                         bucket (EEUR)
   `nedobehl` je běh, který Cloudflare ukončil uprostřed zálohy. Chybějící secret
   `CF_API_TOKEN` nebo `RESEND_API_KEY` ukáže jako `chybiNastaveni` (bez nich se nezálohuje,
   nebo nepřijde e-mail o chybě). U každé databáze je v `_stav.json` i její velikost v D1
-  (`velikostDb`, bajty).
+  (`velikostDb`, bajty), u částečné zálohy navíc `castecna` (tabulky bez dat a limit).
 - Logy: dashboard → Workers & Pages → zalohy-db-osobni → Logs.
 - Během exportu databáze **neodpovídá na dotazy**, u malých databází jde o vteřiny, u databází
   s gigabajty o minuty. Proto se zálohuje v noci, jedna databáze po druhé a v minutě :17, mimo
@@ -60,6 +62,22 @@ d1-zalohy/                         bucket (EEUR)
   znovu a naplní a obnovuje se stejně jako ostatní zálohy. Rozdíl je, že se tabulky čtou
   postupně, záloha tedy není snímek jednoho okamžiku (v noci to nevadí). Fulltext bez obsahu
   (`content=''`) zálohovat nejde, po obnově ho musí naplnit aplikace.
+
+## Částečná záloha
+
+Databázi, která se celá do limitů nevejde a většinu v ní tvoří data, která jde kdykoli znovu
+načíst nebo dopočítat, jde zálohovat **částečně**: celé schéma, data všech tabulek kromě
+vyjmenovaných. Nastavení je ve `wrangler.toml`:
+
+```toml
+[vars.CASTECNA_ZALOHA."nazev-db"]
+bezDat = ["velka_tabulka", "log"]   # tabulky v záloze bez dat
+maxGzMB = 100                       # větší záloha (v gzipu) přijde v e-mailu
+```
+
+Zálohuje se dotazy přes API, ne exportem, a celý export se u takové databáze nespustí nikdy.
+Na osobním účtu žádná databáze částečně zálohovaná není, `CASTECNA_ZALOHA` proto ve `wrangler.toml`
+chybí. Na PLEGI se tak zálohuje k2-bi-db, podrobnosti a obnova jsou v README repa `plegi-cz/zalohy-db`.
 
 ## Založení (jednou)
 
@@ -133,9 +151,10 @@ npm test   # vitest ve workerd s lokálním R2; Cloudflare API, export i Resend 
 ```
 
 - `src/index.js`: cron (tři pokusy, e-mail po posledním, ranní kontrola) a správa přes HTTP
-- `src/zaloha.js`: výpis databází (od nejmenší), export s průběžným dotazováním, limit běhu,
-  uložení, retence, `_stav.json` a `_prubeh.json`
-- `src/dotazy.js`: záloha dotazy pro databáze s virtuální tabulkou, kterou D1 export neumí
+- `src/zaloha.js`: výpis databází (od nejmenší, částečné zálohy první), export s průběžným
+  dotazováním, limit běhu, uložení, retence, `_stav.json` a `_prubeh.json`, nastavení částečné zálohy
+- `src/dotazy.js`: záloha dotazy pro databáze s virtuální tabulkou, kterou D1 export neumí,
+  a pro částečnou zálohu (tabulky z `bezDat` bez dat)
 - `src/nahrani.js`: gzip proud do R2 po částech (multipart), bez načtení do paměti
 - `src/retence.js`: co smazat, pražské datum
 - `src/email.js`: upozornění přes Resend

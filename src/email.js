@@ -25,18 +25,37 @@ export async function posliEmail(env, predmet, text) {
   return false;
 }
 
-/* [předmět, text] e-mailu po posledním nočním pokusu, když některé databázi záloha chybí. */
+/* Bajty jako „123,5 MB" (jedno desetinné místo, celé číslo bez něj). */
+const mb = (bajty) => `${String(Math.round(bajty / 1e5) / 10).replace('.', ',')} MB`;
+
+/* [předmět, text] e-mailu po posledním nočním pokusu, když některé databázi záloha chybí,
+   nebo když částečná záloha přerostla svůj limit (nejspíš v databázi přibyla velká tabulka). */
 export function upozorneni(beh) {
   const chyby = beh.vysledky.filter((v) => !v.ok);
+  const velke = beh.nadLimitem ?? [];
+  const text = [];
+  if (chyby.length) {
+    text.push(`Noční záloha D1 ${beh.datum} ani po posledním pokusu nezazálohovala:`, '', ...chyby.map((v) => `- ${v.db}: ${v.chyba}`), '');
+  }
+  if (velke.length) {
+    text.push(
+      'Částečná záloha je větší než její limit. Nejspíš v databázi přibyla velká tabulka, která se zálohuje i s daty:',
+      '',
+      ...velke.map((v) => `- ${v.db}: ${mb(v.velikostGz)} v gzipu, limit ${mb(v.maxGz)}`),
+      '',
+      'Záloha je hotová. Když jde nová tabulka kdykoli znovu načíst nebo dopočítat, patří do seznamu',
+      'tabulek bez dat (CASTECNA_ZALOHA ve wrangler.toml zálohovače, postup v README).',
+      '',
+    );
+  }
   return [
-    `Záloha DB ${beh.datum}: ${chyby.length} z ${beh.databazi} databází bez zálohy`,
+    chyby.length
+      ? `Záloha DB ${beh.datum}: ${chyby.length} z ${beh.databazi} databází bez zálohy`
+      : `Záloha DB ${beh.datum}: částečná záloha ${velke.map((v) => v.db).join(', ')} je nad limitem`,
     [
-      `Noční záloha D1 ${beh.datum} ani po posledním pokusu nezazálohovala:`,
-      '',
-      ...chyby.map((v) => `- ${v.db}: ${v.chyba}`),
-      '',
-      'Ostatní databáze jsou zazálohované. Přehled je v souboru _stav.json v bucketu záloh.',
-      'Znovu spustit lze ručně: POST /zalohovat na workeru zalohy-db (postup v README repozitáře).',
+      ...text,
+      `${chyby.length ? 'Ostatní databáze' : 'Všechny databáze'} jsou zazálohované. Přehled je v souboru _stav.json v bucketu záloh.`,
+      ...(chyby.length ? ['Znovu spustit lze ručně: POST /zalohovat na workeru zalohy-db (postup v README repozitáře).'] : []),
     ].join('\n'),
   ];
 }

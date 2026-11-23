@@ -45,7 +45,8 @@ export default {
     }
     const chyby = beh.vysledky.filter((v) => !v.ok);
     if (chyby.length) console.error('Záloha D1: bez zálohy zůstalo', JSON.stringify(chyby));
-    if (posledni && chyby.length) await posliEmail(env, ...upozorneni(beh));
+    if (beh.nadLimitem.length) console.warn('Záloha D1: částečná záloha nad limitem', JSON.stringify(beh.nadLimitem));
+    if (posledni && (chyby.length || beh.nadLimitem.length)) await posliEmail(env, ...upozorneni(beh));
   },
 
   /* Správa přes workers.dev, vše jen s SPRAVA_TOKEN (Bearer nebo ?token=):

@@ -4,18 +4,22 @@ import worker, { POSLEDNI_POKUS, KONTROLA } from '../src/index.js';
 import { zalohujVse, STAV_KLIC, PRUBEH_KLIC } from '../src/zaloha.js';
 import { posunDen } from '../src/retence.js';
 import { VELIKOST_CASTI } from '../src/nahrani.js';
+import { upozorneni } from '../src/email.js';
 
 const DNES = new Date('2026-09-27T00:17:00Z');
 const db = (name, file_size = 1000) => ({ uuid: `uuid-${name}`, name, file_size });
 const K2_BI = 3_052_683_264; /* k2-bi-db v listopadu 2026 */
+/* Prostředí s nastavenou částečnou zálohou (ve vitest.config.js je prázdná, ať testy nezávisí
+   na wrangler.toml). defineProperty, ne přiřazení — env je proxy. */
+const sCastecnou = (castecna) => Object.create(env, { CASTECNA_ZALOHA: { value: castecna } });
 
 /* Podvržené Cloudflare API, stažení exportu a Resend. `dumpy` a `chyby` podle názvu databáze.
    Export napoprvé hlásí „běží" a hotový je až při dotazu s bookmarkem (jako skutečné API),
    s `hnedHotovo` hned napoprvé. Export databáze z `bezKonce` nedoběhne nikdy, stažení dumpu
    z `pomalyDump` se po prvním kusu zasekne, dokud ho volající nepřeruší. `priExportu(nazev)`
-   se zavolá na začátku každého exportu. */
+   se zavolá na začátku každého exportu. Dotaz do databáze z `dotazChyby` skončí chybou API. */
 function falesnyUcet({
-  databaze = [], dumpy = {}, chyby = {}, dotazy = {}, hnedHotovo = false, vypisChyba,
+  databaze = [], dumpy = {}, chyby = {}, dotazy = {}, dotazChyby = {}, hnedHotovo = false, vypisChyba,
   bezKonce = [], pomalyDump = [], priExportu,
 } = {}) {
   const volani = { exporty: 0, dotazy: 0, emaily: [] };
@@ -33,6 +37,7 @@ function falesnyUcet({
       if (dotazNa) {
         /* Databáze z `dotazy` odpovídá skutečným SQLite (lokální D1), ostatní nemají virtuální tabulku. */
         volani.dotazy++;
+        if (dotazChyby[dotazNa]) return Response.json({ success: false, errors: [{ code: 7500, message: dotazChyby[dotazNa] }] }, { status: 500 });
         const { sql, params } = JSON.parse(init.body);
         const results = dotazy[dotazNa] ? (await dotazy[dotazNa].prepare(sql).bind(...(params ?? [])).all()).results : [];
         return ok([{ results, success: true, meta: {} }]);
@@ -404,6 +409,103 @@ describe('databáze s fulltextem (FTS5), kterou D1 export neumí', () => {
   });
 });
 
+/* Databáze jako k2-bi-db: velké tabulky z ABRY (deník, log syncu) jdou do zálohy bez dat, ruční
+   data s daty. Ruční tabulka má trigger do auditu, který se při obnově nesmí spustit podruhé;
+   nad velkou tabulkou je index a pohled, d1_migrations má data. */
+const SCHEMA_K2 = [
+  `CREATE TABLE d1_migrations (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE, applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL)`,
+  `CREATE TABLE firmy (id INTEGER PRIMARY KEY, nazev TEXT NOT NULL)`,
+  `CREATE TABLE denik (id INTEGER PRIMARY KEY AUTOINCREMENT, firma_id INTEGER NOT NULL REFERENCES firmy (id), castka REAL)`,
+  `CREATE TABLE sync_log (id INTEGER PRIMARY KEY, firma_id INTEGER REFERENCES firmy (id), zprava TEXT)`,
+  `CREATE TABLE kategorie_rucne (id INTEGER PRIMARY KEY, firma_id INTEGER NOT NULL REFERENCES firmy (id), poznamka TEXT)`,
+  `CREATE TABLE audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, co TEXT NOT NULL)`,
+  `CREATE INDEX idx_denik_firma ON denik (firma_id)`,
+  `CREATE TRIGGER kategorie_audit AFTER INSERT ON kategorie_rucne BEGIN
+     INSERT INTO audit_log (co) VALUES ('kategorie ' || new.id);
+   END`,
+  `CREATE VIEW denik_firmy AS SELECT f.nazev, d.castka FROM denik d JOIN firmy f ON f.id = d.firma_id`,
+];
+
+describe('částečná záloha (CASTECNA_ZALOHA)', () => {
+  it('celé schéma, data bez vyjmenovaných tabulek; jde obnovit do prázdné databáze', async () => {
+    const zdroj = env.ZDROJ_CASTECNA;
+    await zdroj.batch(SCHEMA_K2.map((q) => zdroj.prepare(q)));
+    await zdroj.batch([
+      zdroj.prepare(`INSERT INTO d1_migrations (name) VALUES ('0001_zaklad.sql'), ('0002_kategorie.sql')`),
+      zdroj.prepare(`INSERT INTO firmy VALUES (1, 'K2 invest'), (2, 'Žlutý kůň s.r.o.')`),
+      zdroj.prepare(`INSERT INTO denik (firma_id, castka) VALUES (1, 100.5), (2, -20), (1, 0.1)`),
+      zdroj.prepare(`INSERT INTO sync_log VALUES (1, 1, 'plný sync'), (2, 2, 'chyba; znovu')`),
+      zdroj.prepare(`INSERT INTO kategorie_rucne VALUES (7, 2, 'ručně zařazeno')`),
+      zdroj.prepare(`INSERT INTO audit_log (co) VALUES ('nastavení změněno')`),
+    ]);
+    const ucet = falesnyUcet({
+      databaze: [db('a-db'), db('k2-bi-db', K2_BI)],
+      dumpy: { 'a-db': 'SQL' },
+      dotazy: { 'k2-bi-db': zdroj },
+      chyby: { 'k2-bi-db': 'celý export se u částečné zálohy nesmí spustit' },
+      hnedHotovo: true,
+    });
+    const prostredi = sCastecnou({ 'k2-bi-db': { bezDat: ['denik', 'sync_log', 'uz-neexistuje'], maxGzMB: 100 } });
+
+    const beh = await zalohujVse(prostredi, { ted: DNES, pauzaMs: 0 });
+
+    /* částečná záloha je malá, jde první i u největší databáze */
+    expect(beh.vysledky.map((v) => v.db)).toEqual(['k2-bi-db', 'a-db']);
+    expect(beh.vysledky[0]).toMatchObject({ db: 'k2-bi-db', ok: true, dotazy: true, bezDat: ['denik', 'sync_log'] });
+    expect(ucet.exporty).toBe(1); /* jen a-db */
+    expect(beh.nadLimitem).toEqual([]);
+    const stav = await json(STAV_KLIC);
+    expect(stav.databaze[0]).toEqual({
+      db: 'k2-bi-db', posledni: '2026-09-27', velikostGz: expect.any(Number), velikostDb: K2_BI,
+      castecna: { bezDat: ['denik', 'sync_log', 'uz-neexistuje'], maxGz: 100_000_000 },
+    });
+    expect(stav.databaze[1]).not.toHaveProperty('castecna');
+
+    const sql = await text('k2-bi-db/2026-09-27.sql.gz');
+    expect(sql).toMatch(/^-- Částečná záloha: celé schéma, ale tabulky denik, sync_log jsou bez dat/);
+    expect(sql).not.toMatch(/INSERT INTO "(denik|sync_log)"|_cf_/);
+
+    const cil = env.CIL_CASTECNA;
+    await cil.batch(prikazy(sql).map((q) => cil.prepare(q)));
+    for (const dotaz of [
+      'SELECT * FROM d1_migrations ORDER BY id',
+      'SELECT * FROM firmy ORDER BY id',
+      'SELECT * FROM kategorie_rucne ORDER BY id',
+      'SELECT * FROM audit_log ORDER BY id', /* trigger při obnově nepřidal druhý záznam */
+      'SELECT name, seq FROM sqlite_sequence ORDER BY name',
+      `SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE '\\_cf\\_%' ESCAPE '\\' ORDER BY type, name`,
+    ]) {
+      expect(await vsechno(cil, dotaz)).toEqual(await vsechno(zdroj, dotaz));
+    }
+    expect(await vsechno(cil, 'SELECT (SELECT count(*) FROM denik) AS denik, (SELECT count(*) FROM sync_log) AS sync_log')).toEqual([{ denik: 0, sync_log: 0 }]);
+    expect(await vsechno(cil, 'SELECT * FROM denik_firmy')).toEqual([]);
+    /* po obnově funguje trigger a velká tabulka jde znovu naplnit (číslování pokračuje) */
+    await cil.prepare(`INSERT INTO kategorie_rucne VALUES (8, 1, 'nová')`).run();
+    expect(await vsechno(cil, 'SELECT co FROM audit_log ORDER BY id DESC LIMIT 1')).toEqual([{ co: 'kategorie 8' }]);
+    expect((await cil.prepare(`INSERT INTO denik (firma_id, castka) VALUES (1, 5) RETURNING id`).first()).id).toBe(4);
+  });
+
+  it('chybné nastavení databázi nezazálohuje a celý export se nespustí', async () => {
+    const ucet = falesnyUcet({ databaze: [db('k2-bi-db', K2_BI)], dumpy: { 'k2-bi-db': 'CELÝ EXPORT' }, hnedHotovo: true });
+    for (const spatne of [{}, { bezDat: [] }, { bezDat: 'denik' }, { bezDat: ['denik', ''] }]) {
+      const beh = await zalohujVse(sCastecnou({ 'k2-bi-db': spatne }), { ted: DNES, pauzaMs: 0 });
+      expect(beh.vysledky).toEqual([
+        { db: 'k2-bi-db', ok: false, chyba: 'Chybné nastavení CASTECNA_ZALOHA ve wrangler.toml: chybí seznam tabulek bez dat (bezDat).' },
+      ]);
+    }
+    expect(ucet.exporty).toBe(0);
+    expect(ucet.dotazy).toBe(0);
+    expect(await env.ZALOHY.head('k2-bi-db/2026-09-27.sql.gz')).toBeNull();
+  });
+
+  it('k chybě částečné zálohy se velikost databáze nepřipisuje, ta za ni nemůže', async () => {
+    const ucet = falesnyUcet({ databaze: [db('k2-bi-db', K2_BI)], dotazChyby: { 'k2-bi-db': 'D1 je nedostupná' } });
+    const beh = await zalohujVse(sCastecnou({ 'k2-bi-db': { bezDat: ['denik'] } }), { ted: DNES, pauzaMs: 0 });
+    expect(beh.vysledky).toEqual([{ db: 'k2-bi-db', ok: false, chyba: 'D1 je nedostupná' }]);
+    expect(ucet.exporty).toBe(0);
+  });
+});
+
 describe('noční cron a upozornění', () => {
   const cron = (vyraz, iso) => createScheduledController({ cron: vyraz, scheduledTime: Date.parse(iso) });
 
@@ -476,6 +578,38 @@ describe('noční cron a upozornění', () => {
     expect(ucet.emaily[0].subject).toBe('Záloha DB 2026-09-27: noční běh nedoběhl');
     expect(ucet.emaily[0].text).toContain('Dnes žádný pokus nedoběhl do konce');
   });
+
+  it('po posledním pokusu e-mail, když částečná záloha přeroste limit; pod limitem nic', async () => {
+    /* podvržené API vrací prázdnou databázi, záloha má v gzipu desítky bajtů */
+    const ucet = falesnyUcet({ databaze: [db('k2-bi-db', K2_BI)], hnedHotovo: true });
+    await worker.scheduled(cron(POSLEDNI_POKUS, '2026-09-27T02:17:00Z'), sCastecnou({ 'k2-bi-db': { bezDat: ['denik'], maxGzMB: 100 } }));
+    expect(ucet.emaily).toHaveLength(0);
+
+    const nadLimitem = sCastecnou({ 'k2-bi-db': { bezDat: ['denik'], maxGzMB: 0.00001 } }); /* 10 bajtů */
+    await worker.scheduled(cron('17 0 * * *', '2026-09-28T00:17:00Z'), nadLimitem);
+    expect(ucet.emaily).toHaveLength(0); /* až po posledním pokusu, ten zálohu jen najde hotovou */
+    await worker.scheduled(cron(POSLEDNI_POKUS, '2026-09-28T02:17:00Z'), nadLimitem);
+    expect(ucet.emaily).toHaveLength(1);
+    expect(ucet.emaily[0].subject).toBe('Záloha DB 2026-09-28: částečná záloha k2-bi-db je nad limitem');
+    expect(ucet.emaily[0].text).toMatch(/^Částečná záloha je větší než její limit\. .*\n\n- k2-bi-db: /);
+    expect(ucet.emaily[0].text).toContain('CASTECNA_ZALOHA ve wrangler.toml');
+    expect(ucet.emaily[0].text).toContain('Všechny databáze jsou zazálohované.');
+    expect(ucet.emaily[0].text).not.toContain('POST /zalohovat');
+  });
+
+  it('e-mail s databází bez zálohy i s částečnou zálohou nad limitem', () => {
+    const [predmet, text] = upozorneni({
+      datum: '2026-11-24',
+      databazi: 56,
+      vysledky: [{ db: 'a-db', ok: true }, { db: 'rozbita-db', ok: false, chyba: 'Export selhal: X' }],
+      nadLimitem: [{ db: 'k2-bi-db', velikostGz: 123_456_789, maxGz: 100_000_000 }],
+    });
+    expect(predmet).toBe('Záloha DB 2026-11-24: 1 z 56 databází bez zálohy');
+    expect(text).toContain('- rozbita-db: Export selhal: X');
+    expect(text).toContain('- k2-bi-db: 123,5 MB v gzipu, limit 100 MB');
+    expect(text).toContain('Ostatní databáze jsou zazálohované.');
+    expect(text).toContain('POST /zalohovat');
+  });
 });
 
 describe('správa přes HTTP', () => {
@@ -540,6 +674,14 @@ describe('správa přes HTTP', () => {
     expect(r.telo.vysledky).toEqual([expect.objectContaining({ db: 'b-db', ok: true })]);
     r = await zavolej('/zalohovat?db=preklep-db', { method: 'POST', token: 'test-sprava' });
     expect(r).toEqual({ status: 500, telo: { error: 'Na účtu není databáze preklep-db.' } });
+  });
+
+  it('ruční POST /zalohovat?db=k2-bi-db&znovu=1 zálohuje částečně, nikdy celým exportem', async () => {
+    const ucet = falesnyUcet({ databaze: [db('k2-bi-db', K2_BI)], dumpy: { 'k2-bi-db': 'CELÝ EXPORT' }, hnedHotovo: true });
+    const prostredi = sCastecnou({ 'k2-bi-db': { bezDat: ['denik'] } });
+    const r = await zavolej('/zalohovat?db=k2-bi-db&znovu=1', { method: 'POST', token: 'test-sprava', prostredi });
+    expect(r.telo.vysledky).toEqual([expect.objectContaining({ db: 'k2-bi-db', ok: true, dotazy: true })]);
+    expect(ucet.exporty).toBe(0);
   });
 
   it('POST /test-email pošle zkušební e-mail', async () => {

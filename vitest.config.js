@@ -8,9 +8,15 @@ export default defineConfig({
     cloudflareTest({
       wrangler: { configPath: './wrangler.toml' },
       miniflare: {
-        bindings: { CF_API_TOKEN: 'test-cf-token', RESEND_API_KEY: 'test-resend', SPRAVA_TOKEN: 'test-sprava' },
-        /* Zdroj: databáze s fulltextem, kterou podvržené API čte; cíl: obnova ze zálohy. */
-        d1Databases: ['ZDROJ', 'CIL'],
+        bindings: {
+          CF_API_TOKEN: 'test-cf-token', RESEND_API_KEY: 'test-resend', SPRAVA_TOKEN: 'test-sprava',
+          /* Částečnou zálohu si testy nastavují samy, výsledky tak nezávisí na wrangler.toml
+             (repa PLEGI a osobní se v něm liší). */
+          CASTECNA_ZALOHA: {},
+        },
+        /* Zdroj: databáze, kterou podvržené API čte (s fulltextem / částečná záloha);
+           cíl: obnova ze zálohy. */
+        d1Databases: ['ZDROJ', 'CIL', 'ZDROJ_CASTECNA', 'CIL_CASTECNA'],
       },
     }),
   ],

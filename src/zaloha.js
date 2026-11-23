@@ -14,7 +14,8 @@ export const PRUBEH_KLIC = '_prubeh.json';
 /* Cron smí běžet 15 min, pak ho Cloudflare bez varování ukončí. Záloha, která do té doby
    nedoběhne, se proto přeruší sama a běh stihne zapsat stav a poslat e-mail. */
 const CAS_BEHU_MS = 14 * 60_000;
-/* U chyby velké databáze se připíše i její velikost — příčinou bývá ona. */
+/* U chyby velké databáze se připíše i její velikost — příčinou bývá ona. U částečné zálohy ne,
+   ta na velikosti databáze nezávisí. */
 const VELKA_DB = 1e9;
 const PRERUSENO = 'Při záloze této databáze dnes už Cloudflare ukončil běh (limit Workeru), dnes se proto znovu nezkouší.';
 /* Jen soubory záloh — cokoliv jiného ve složce retence nechá být. Nekomprimované .sql jsou
@@ -24,8 +25,23 @@ const ZALOHA = /^(.+)\/(\d{4}-\d{2}-\d{2})\.sql(\.gz)?$/;
 /* Signál jednoho volání: vyprší po `ms`, nebo dřív s koncem běhu. */
 const sLimitem = (konecBehu, ms) => (konecBehu ? AbortSignal.any([konecBehu, AbortSignal.timeout(ms)]) : AbortSignal.timeout(ms));
 
-const sVelikosti = (chyba, db) =>
-  db.file_size >= VELKA_DB ? `${chyba} Databáze má ${(db.file_size / 1e9).toFixed(2).replace('.', ',')} GB.` : chyba;
+const sVelikosti = (chyba, db, castecna) =>
+  db.file_size >= VELKA_DB && !castecna ? `${chyba} Databáze má ${(db.file_size / 1e9).toFixed(2).replace('.', ',')} GB.` : chyba;
+
+/* Částečná záloha (var CASTECNA_ZALOHA ve wrangler.toml): celé schéma, ale tabulky z `bezDat`
+   bez dat. Jsou to kopie dat z jiného systému nebo výpočty, které jde kdykoli znovu načíst.
+   Jde dotazy, ne exportem: export databázi po celou dobu blokuje a celá se do limitů nevejde
+   (k2-bi-db přes 3 GB, listopad 2026). Chybné nastavení databázi nezazálohuje vůbec, aby se
+   místo částečné zálohy nespustil celý export. `maxGz`: větší záloha přijde v e-mailu. */
+function castecna(env, nazev) {
+  const nastaveni = env.CASTECNA_ZALOHA?.[nazev];
+  if (!nastaveni) return null;
+  const { bezDat, maxGzMB } = nastaveni;
+  if (!Array.isArray(bezDat) || !bezDat.length || bezDat.some((t) => typeof t !== 'string' || !t)) {
+    return { chyba: 'Chybné nastavení CASTECNA_ZALOHA ve wrangler.toml: chybí seznam tabulek bez dat (bezDat).' };
+  }
+  return { bezDat, ...(maxGzMB > 0 && { maxGz: maxGzMB * 1e6 }) };
+}
 
 async function cfApi(env, cesta, telo, konecBehu) {
   const res = await fetch(`${API}/accounts/${env.CF_ACCOUNT_ID}${cesta}`, {
@@ -88,12 +104,16 @@ async function stahniExport(env, uuid, moznosti) {
 }
 
 /* Databázi s virtuální tabulkou (fulltext FTS5) D1 export odmítne celou — ta se zálohuje
-   dotazy (src/dotazy.js). Ostatní exportem, ten je rychlejší a je to snímek jednoho okamžiku. */
-async function zalohujDatabazi(env, db, klic, moznosti) {
+   dotazy (src/dotazy.js), stejně jako částečná záloha. Ostatní exportem, ten je rychlejší
+   a je to snímek jednoho okamžiku. */
+async function zalohujDatabazi(env, db, klic, { castecna: nastaveni, ...moznosti }) {
+  if (nastaveni?.chyba) throw new Error(nastaveni.chyba);
   const dotaz = (sql, params) => cfDotaz(env, db.uuid, sql, params, moznosti.konecBehu);
   const seznam = await dotaz('PRAGMA table_list');
-  const dotazy = seznam.some((t) => t.type === 'virtual');
-  const zdroj = dotazy ? proudZTextu(sqlDotazy(dotaz, seznam)) : await stahniExport(env, db.uuid, moznosti);
+  const dotazy = Boolean(nastaveni) || seznam.some((t) => t.type === 'virtual');
+  const zdroj = dotazy
+    ? proudZTextu(sqlDotazy(dotaz, seznam, { bezDat: nastaveni?.bezDat }))
+    : await stahniExport(env, db.uuid, moznosti);
   let sql = 0;
   const pocitadlo = new TransformStream({
     transform(kus, ovladac) { sql += kus.byteLength; ovladac.enqueue(kus); },
@@ -104,7 +124,8 @@ async function zalohujDatabazi(env, db, klic, moznosti) {
     await env.ZALOHY.delete(klic);
     throw new Error('Export je prázdný.');
   }
-  return { sql, gz, ...(dotazy && { dotazy: true }) };
+  const bezDat = nastaveni?.bezDat.filter((t) => seznam.some((s) => s.schema === 'main' && s.name === t));
+  return { sql, gz, ...(dotazy && { dotazy: true }), ...(bezDat && { bezDat }) };
 }
 
 async function vypisZaloh(env, prefix) {
@@ -142,11 +163,13 @@ async function ulozStav(env, dnes, databaze, vysledky) {
     databaze: databaze.map((db) => {
       const v = vysledky.find((x) => x.db === db.name);
       const p = posledni.get(db.name);
+      const c = castecna(env, db.name);
       return {
         db: db.name,
         posledni: p?.datum ?? null,
         velikostGz: p?.velikost ?? null,
         velikostDb: db.file_size ?? null,
+        ...(c?.bezDat && { castecna: { bezDat: c.bezDat, ...(c.maxGz && { maxGz: c.maxGz }) } }),
         ...(v && !v.ok && { chyba: v.chyba }),
       };
     }),
@@ -189,26 +212,30 @@ export async function zapisChybuBehu(env, ted, chyba) {
 
 /* `znovu` přepíše i dnešní zálohy, které už existují (ruční spuštění), `jen` zálohuje jen
    vyjmenované databáze. Databáze jdou od nejmenší, takže velká databáze, která se do běhu
-   nevejde, nezdrží ostatní. Po `limitMs` se další záloha nezačne a rozpracovaná se po `casMs`
-   přeruší (cron má limit 15 min) — zbytek dorovná další noční pokus. */
+   nevejde, nezdrží ostatní. Částečná záloha je malá i u velké databáze, jde proto mezi první.
+   Po `limitMs` se další záloha nezačne a rozpracovaná se po `casMs` přeruší (cron má limit
+   15 min) — zbytek dorovná další noční pokus. `nadLimitem`: dnešní částečné zálohy větší než
+   jejich `maxGz` (nejspíš v databázi přibyla velká tabulka). */
 export async function zalohujVse(env, { ted = new Date(), znovu = false, jen, pauzaMs, limitMs = 12 * 60_000, casMs = CAS_BEHU_MS } = {}) {
   if (!env.CF_API_TOKEN || !env.CF_ACCOUNT_ID) throw new Error('Chybí CF_API_TOKEN (secret) nebo CF_ACCOUNT_ID (var).');
   const zacatek = Date.now();
   const konecBehu = AbortSignal.timeout(casMs);
   const dnes = datumPraha(ted);
-  const databaze = (await seznamDatabazi(env)).sort((a, b) => (a.file_size ?? 0) - (b.file_size ?? 0));
+  const poradi = (db) => (castecna(env, db.name) ? 0 : db.file_size ?? 0);
+  const databaze = (await seznamDatabazi(env)).sort((a, b) => poradi(a) - poradi(b));
   const nezname = (jen ?? []).filter((nazev) => !databaze.some((db) => db.name === nazev));
   if (nezname.length) throw new Error(`Na účtu není databáze ${nezname.join(', ')}.`);
   const prubeh = dnesniPrubeh(await nactiPrubeh(env), dnes);
   const vysledky = [];
   for (const db of jen ? databaze.filter((d) => jen.includes(d.name)) : databaze) {
     const klic = `${db.name}/${dnes}.sql.gz`;
+    const nastaveni = castecna(env, db.name);
     if (!znovu && (await env.ZALOHY.head(klic))) {
       vysledky.push({ db: db.name, ok: true, uzBylo: true });
       continue;
     }
     if (!znovu && prubeh.preruseno.includes(db.name)) {
-      vysledky.push({ db: db.name, ok: false, chyba: sVelikosti(PRERUSENO, db) });
+      vysledky.push({ db: db.name, ok: false, chyba: sVelikosti(PRERUSENO, db, nastaveni) });
       continue;
     }
     if (konecBehu.aborted || Date.now() - zacatek > limitMs) {
@@ -217,19 +244,22 @@ export async function zalohujVse(env, { ted = new Date(), znovu = false, jen, pa
     }
     await ulozJson(env, PRUBEH_KLIC, { ...prubeh, zpracovava: { db: db.name, od: new Date().toISOString() } });
     try {
-      const zaloha = await zalohujDatabazi(env, db, klic, { pauzaMs, konecBehu });
+      const zaloha = await zalohujDatabazi(env, db, klic, { pauzaMs, konecBehu, castecna: nastaveni });
       const smazano = await uklid(env, db.name, dnes);
       vysledky.push({ db: db.name, ok: true, klic, ...zaloha, smazano });
     } catch (err) {
       const chyba = konecBehu.aborted
         ? `Záloha nedoběhla do limitu běhu (${Math.round(casMs / 60_000)} min) a přerušila se.`
         : String(err?.message ?? err);
-      vysledky.push({ db: db.name, ok: false, chyba: sVelikosti(chyba, db) });
+      vysledky.push({ db: db.name, ok: false, chyba: sVelikosti(chyba, db, nastaveni) });
     }
   }
   await ulozJson(env, PRUBEH_KLIC, prubeh);
   const stav = await ulozStav(env, dnes, databaze, vysledky);
-  return { datum: dnes, databazi: databaze.length, vysledky, stav };
+  const nadLimitem = stav.databaze
+    .filter((d) => d.posledni === dnes && d.castecna?.maxGz && d.velikostGz > d.castecna.maxGz)
+    .map((d) => ({ db: d.db, velikostGz: d.velikostGz, maxGz: d.castecna.maxGz }));
+  return { datum: dnes, databazi: databaze.length, vysledky, stav, nadLimitem };
 }
 
 /* Stav pro monitoring (status.plegi.cz): v pořádku, když poslední běh není starší než 26 h,
