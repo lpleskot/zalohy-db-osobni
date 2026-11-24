@@ -5,6 +5,8 @@ import { zalohujVse, STAV_KLIC, PRUBEH_KLIC } from '../src/zaloha.js';
 import { posunDen } from '../src/retence.js';
 import { VELIKOST_CASTI } from '../src/nahrani.js';
 import { upozorneni } from '../src/email.js';
+import { odkazy, odkazyDopredu } from '../src/dotazy.js';
+import { preskladej, rozdelPrikazy } from '../scripts/preskladani.js';
 
 const DNES = new Date('2026-09-27T00:17:00Z');
 const db = (name, file_size = 1000) => ({ uuid: `uuid-${name}`, name, file_size });
@@ -404,8 +406,98 @@ describe('databáze s fulltextem (FTS5), kterou D1 export neumí', () => {
     const ucet = falesnyUcet({ databaze: [db('a-db')], dumpy: { 'a-db': 'SQL' } });
     const beh = await zalohujVse(env, { ted: DNES, pauzaMs: 0 });
     expect(beh.vysledky[0]).toEqual(expect.not.objectContaining({ dotazy: true }));
-    expect(ucet.dotazy).toBe(1); /* jen PRAGMA table_list */
+    expect(ucet.dotazy).toBe(2); /* jen PRAGMA table_list a pořadí tabulek ze sqlite_master */
     expect(ucet.exporty).toBe(2);
+  });
+});
+
+describe('pořadí tabulek v záloze (odkaz na později založenou tabulku)', () => {
+  it('najde odkazy ve všech zápisech REFERENCES a ty, které vedou dopředu', () => {
+    expect(odkazy(`CREATE TABLE a (b_id REFERENCES b(id), c INTEGER references "Cé ""x"""(id), d REFERENCES [e f],
+      g REFERENCES \`h\`, i REFERENCES j, k TEXT DEFAULT 'bez odkazu')`)).toEqual(['b', 'cé "x"', 'e f', 'h', 'j']);
+    expect(odkazyDopredu([
+      { name: 'zakazky', sql: 'CREATE TABLE zakazky (id INTEGER PRIMARY KEY, objekt_id REFERENCES Objekty, nadrazena REFERENCES zakazky)' },
+      { name: 'Objekty', sql: 'CREATE TABLE Objekty (id INTEGER PRIMARY KEY)' },
+      { name: 'polozky', sql: 'CREATE TABLE polozky (zakazka_id REFERENCES zakazky, objekt_id REFERENCES objekty)' },
+    ])).toEqual(['zakazky → objekty']);
+  });
+
+  it('databázi s odkazem dopředu zazálohuje dotazy, nejdřív tabulky a data rodičů napřed; obnova projde i po příkazech', async () => {
+    const zdroj = env.ZDROJ_PORADI;
+    /* jako k2-bi-db: sloupec s odkazem na později založenou tabulku přidaný přes ALTER TABLE */
+    await zdroj.batch([
+      'CREATE TABLE firmy (id INTEGER PRIMARY KEY, nazev TEXT NOT NULL)',
+      'CREATE TABLE zakazky (id INTEGER PRIMARY KEY, firma_id INTEGER NOT NULL REFERENCES firmy (id), nazev TEXT)',
+      'CREATE TABLE stitky_zakazek (zakazka_id INTEGER NOT NULL REFERENCES zakazky, stitek TEXT NOT NULL REFERENCES "Stitky")',
+      'CREATE TABLE objekty (id INTEGER PRIMARY KEY, nazev TEXT NOT NULL)',
+      'ALTER TABLE zakazky ADD COLUMN objekt_id INTEGER REFERENCES objekty(id)',
+      'CREATE TABLE "Stitky" (kod TEXT PRIMARY KEY) WITHOUT ROWID',
+      `INSERT INTO firmy VALUES (1, 'K2'), (2, 'PLEGI')`,
+      `INSERT INTO objekty VALUES (5, 'Havlíčkova')`,
+      `INSERT INTO "Stitky" VALUES ('a'), ('b')`,
+      `INSERT INTO zakazky VALUES (10, 1, 'Oprava; střechy', 5), (11, 2, 'Web', NULL)`,
+      `INSERT INTO stitky_zakazek VALUES (10, 'a'), (11, 'b')`,
+    ].map((q) => zdroj.prepare(q)));
+    const ucet = falesnyUcet({
+      databaze: [db('poradi-db')], dotazy: { 'poradi-db': zdroj }, chyby: { 'poradi-db': 'export se tu nemá spustit' },
+    });
+
+    const beh = await zalohujVse(env, { ted: DNES, pauzaMs: 0 });
+
+    expect(beh.vysledky[0]).toMatchObject({ db: 'poradi-db', ok: true, dotazy: true });
+    expect(ucet.exporty).toBe(0);
+    const sql = await text('poradi-db/2026-09-27.sql.gz');
+    expect(sql).toMatch(/^-- Záloha dotazy: tabulka odkazuje na tabulku založenou až po ní \(zakazky → objekty, stitky_zakazek → stitky\)/);
+    expect(sql.indexOf('INSERT INTO')).toBeGreaterThan(sql.lastIndexOf('CREATE TABLE'));
+    const poradiDat = [...new Set([...sql.matchAll(/^INSERT INTO "([^"]+)"/gm)].map((m) => m[1]))];
+    expect(poradiDat).toEqual(['firmy', 'objekty', 'zakazky', 'Stitky', 'stitky_zakazek']);
+
+    /* po jednotlivých příkazech (jako po blocích v D1 Console): bez odložené kontroly cizích
+       klíčů projde jen tehdy, když data rodičů jdou napřed */
+    const cil = env.CIL_PORADI;
+    for (const q of prikazy(sql)) await cil.prepare(q).run();
+    for (const dotaz of [
+      'SELECT * FROM firmy ORDER BY id',
+      'SELECT * FROM objekty',
+      'SELECT * FROM zakazky ORDER BY id',
+      'SELECT * FROM "Stitky" ORDER BY kod',
+      'SELECT * FROM stitky_zakazek ORDER BY zakazka_id',
+    ]) {
+      expect(await vsechno(cil, dotaz)).toEqual(await vsechno(zdroj, dotaz));
+    }
+    await expect(cil.prepare(`INSERT INTO zakazky VALUES (99, 999, 'bez firmy', NULL)`).run()).rejects.toThrow(/FOREIGN KEY/);
+  });
+
+  it('skript před obnovou přeskládá zálohu z D1 exportu tak, aby šla nahrát', async () => {
+    /* jako D1 export: tabulky v pořadí sqlite_master, každá hned s daty; texty se středníkem,
+       „komentářem“ a příkazem na začátku řádku; trigger s CASE … END uvnitř */
+    const zExportu = [
+      'PRAGMA defer_foreign_keys=TRUE;',
+      'CREATE TABLE zakazky (id INTEGER PRIMARY KEY, nazev TEXT, objekt_id INTEGER REFERENCES objekty(id));',
+      `INSERT INTO "zakazky" VALUES(1,'středník; a -- tohle není komentář',5);`,
+      `INSERT INTO "zakazky" VALUES(2,'víc řádků\nCREATE TABLE neni_prikaz (x);\nkonec',NULL);`,
+      'CREATE TABLE objekty (\n  id INTEGER PRIMARY KEY,\n  nazev TEXT\n);',
+      `INSERT INTO "objekty" VALUES(5,'O''Brien');`,
+      'CREATE TABLE log (co TEXT);',
+      `CREATE TRIGGER zakazky_log AFTER UPDATE ON zakazky BEGIN\n  INSERT INTO log VALUES (CASE WHEN new.nazev IS NULL THEN 'prázdné' ELSE 'změna; ' || new.nazev END);\nEND;`,
+    ].join('\n');
+    await expect(env.CIL_SKRIPT.batch(prikazy(zExportu).map((q) => env.CIL_SKRIPT.prepare(q)))).rejects.toThrow(/no such table: main\.objekty/);
+
+    const { sql, tabulek, prikazu } = preskladej(zExportu);
+    expect({ tabulek, prikazu }).toEqual({ tabulek: 3, prikazu: 8 });
+    expect(rozdelPrikazy(sql).map((p) => p.trim().split(/[\s(]/).slice(0, 3).join(' '))).toEqual([
+      'PRAGMA defer_foreign_keys=TRUE;', 'CREATE TABLE zakazky', 'CREATE TABLE objekty', 'CREATE TABLE log',
+      'INSERT INTO "zakazky"', 'INSERT INTO "zakazky"', 'INSERT INTO "objekty"', 'CREATE TRIGGER zakazky_log',
+    ]);
+    const cil = env.CIL_PRESKLADANA;
+    await cil.batch(prikazy(sql).map((q) => cil.prepare(q)));
+    expect(await vsechno(cil, 'SELECT * FROM zakazky ORDER BY id')).toEqual([
+      { id: 1, nazev: 'středník; a -- tohle není komentář', objekt_id: 5 },
+      { id: 2, nazev: 'víc řádků\nCREATE TABLE neni_prikaz (x);\nkonec', objekt_id: null },
+    ]);
+    expect(await vsechno(cil, 'SELECT * FROM objekty')).toEqual([{ id: 5, nazev: "O'Brien" }]);
+    await cil.prepare(`UPDATE zakazky SET nazev = 'nový' WHERE id = 2`).run();
+    expect(await vsechno(cil, 'SELECT co FROM log')).toEqual([{ co: 'změna; nový' }]);
   });
 });
 

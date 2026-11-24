@@ -14,9 +14,11 @@ export default defineConfig({
              (repa PLEGI a osobní se v něm liší). */
           CASTECNA_ZALOHA: {},
         },
-        /* Zdroj: databáze, kterou podvržené API čte (s fulltextem / částečná záloha);
-           cíl: obnova ze zálohy. */
-        d1Databases: ['ZDROJ', 'CIL', 'ZDROJ_CASTECNA', 'CIL_CASTECNA'],
+        /* Zdroj: databáze, kterou podvržené API čte (s fulltextem / částečná záloha / odkaz na
+           později založenou tabulku); cíl: obnova ze zálohy. */
+        d1Databases: [
+          'ZDROJ', 'CIL', 'ZDROJ_CASTECNA', 'CIL_CASTECNA', 'ZDROJ_PORADI', 'CIL_PORADI', 'CIL_SKRIPT', 'CIL_PRESKLADANA',
+        ],
       },
     }),
   ],

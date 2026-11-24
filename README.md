@@ -62,6 +62,12 @@ d1-zalohy/                         bucket (EEUR)
   znovu a naplní a obnovuje se stejně jako ostatní zálohy. Rozdíl je, že se tabulky čtou
   postupně, záloha tedy není snímek jednoho okamžiku (v noci to nevadí). Fulltext bez obsahu
   (`content=''`) zálohovat nejde, po obnově ho musí naplnit aplikace.
+- **Tabulka, která odkazuje na tabulku založenou až po ní** (sloupec přidaný přes
+  `ALTER TABLE … REFERENCES`, přestavěná tabulka): D1 export ukládá tabulky v pořadí, v jakém je
+  eviduje SQLite, každou hned s daty, a import takového exportu skončí `no such table`. Worker
+  to pozná ze `sqlite_master` a takovou databázi zazálohuje také **dotazy**. Ty od 24. 11. 2026
+  zakládají nejdřív všechny tabulky a data řadí tak, aby tabulka, na kterou se odkazuje, šla
+  první. Na osobním účtu se to 24. 11. 2026 netýkalo žádné databáze, na PLEGI 13.
 
 ## Částečná záloha
 
@@ -127,11 +133,16 @@ Pro starší stav nebo smazanou databázi se obnovuje ze zálohy v R2, vždy do 
 
 1. Stáhnout soubor: R2 → d1-zalohy → složka databáze → soubor → Download, nebo
    `npx wrangler r2 object get d1-zalohy/<databaze>/2026-09-27.sql.gz --remote --file zaloha.sql.gz`.
-2. Rozbalit: `gunzip zaloha.sql.gz` (na Windows 7-Zip), vznikne `zaloha.sql`.
-3. Založit novou databázi a nahrát zálohu:
+2. Rozbalit a přeskládat: `cd ~/Projects/zalohy-db-osobni && node scripts/preskladej-zalohu.mjs <cesta>/zaloha.sql.gz`,
+   vznikne `zaloha-obnova.sql`. Skript přesune založení všech tabulek na začátek, aby zálohu
+   z exportu šlo nahrát, i když v ní tabulka odkazuje na tabulku založenou až po ní (jinak import
+   skončí `no such table`). Ostatním zálohám neškodí. Starší nekomprimované `.sql` umí také. Na
+   zálohy nad několik set MB nestačí paměť, ty jen rozbalit (`gunzip zaloha.sql.gz`, na Windows 7-Zip).
+3. Založit novou databázi a nahrát zálohu. Import, který skončí chybou, nechá databázi beze
+   změny, jde zopakovat:
    ```sh
    npx wrangler d1 create <databaze>-obnova
-   npx wrangler d1 execute <databaze>-obnova --remote --file zaloha.sql
+   npx wrangler d1 execute <databaze>-obnova --remote --file zaloha-obnova.sql
    ```
 4. Zkontrolovat data. Pak buď přepnout projekt na novou databázi (`database_id` v jeho
    `wrangler.toml`), nebo z ní přenést jen potřebná data.
@@ -154,7 +165,8 @@ npm test   # vitest ve workerd s lokálním R2; Cloudflare API, export i Resend 
 - `src/zaloha.js`: výpis databází (od nejmenší, částečné zálohy první), export s průběžným
   dotazováním, limit běhu, uložení, retence, `_stav.json` a `_prubeh.json`, nastavení částečné zálohy
 - `src/dotazy.js`: záloha dotazy pro databáze s virtuální tabulkou, kterou D1 export neumí,
-  a pro částečnou zálohu (tabulky z `bezDat` bez dat)
+  s odkazem na později založenou tabulku a pro částečnou zálohu (tabulky z `bezDat` bez dat)
+- `scripts/preskladej-zalohu.mjs`, `scripts/preskladani.js`: přeskládání starší zálohy před obnovou
 - `src/nahrani.js`: gzip proud do R2 po částech (multipart), bez načtení do paměti
 - `src/retence.js`: co smazat, pražské datum
 - `src/email.js`: upozornění přes Resend

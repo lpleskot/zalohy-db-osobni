@@ -3,7 +3,7 @@
    a stav do _stav.json. Nová databáze na účtu se tak zálohuje sama od první noci. */
 import { datumPraha, posunDen, kSmazani } from './retence.js';
 import { nahrajProud } from './nahrani.js';
-import { sqlDotazy, proudZTextu } from './dotazy.js';
+import { sqlDotazy, proudZTextu, odkazyDopredu } from './dotazy.js';
 
 const API = 'https://api.cloudflare.com/client/v4';
 export const STAV_KLIC = '_stav.json';
@@ -103,14 +103,18 @@ async function stahniExport(env, uuid, moznosti) {
   return dump.body;
 }
 
-/* Databázi s virtuální tabulkou (fulltext FTS5) D1 export odmítne celou — ta se zálohuje
-   dotazy (src/dotazy.js), stejně jako částečná záloha. Ostatní exportem, ten je rychlejší
-   a je to snímek jednoho okamžiku. */
+/* Dotazy (src/dotazy.js) se zálohuje: databáze s virtuální tabulkou (fulltext FTS5), kterou
+   D1 export odmítne celou; databáze, ve které tabulka odkazuje na tabulku založenou až po ní,
+   protože export ukládá tabulky v pořadí sqlite_master a nešel by nahrát; a částečná záloha.
+   Ostatní exportem, ten je rychlejší a je to snímek jednoho okamžiku. */
 async function zalohujDatabazi(env, db, klic, { castecna: nastaveni, ...moznosti }) {
   if (nastaveni?.chyba) throw new Error(nastaveni.chyba);
   const dotaz = (sql, params) => cfDotaz(env, db.uuid, sql, params, moznosti.konecBehu);
   const seznam = await dotaz('PRAGMA table_list');
-  const dotazy = Boolean(nastaveni) || seznam.some((t) => t.type === 'virtual');
+  const dotazy =
+    Boolean(nastaveni) ||
+    seznam.some((t) => t.type === 'virtual') ||
+    odkazyDopredu(await dotaz("SELECT name, sql FROM sqlite_master WHERE type = 'table' AND sql IS NOT NULL ORDER BY rowid")).length > 0;
   const zdroj = dotazy
     ? proudZTextu(sqlDotazy(dotaz, seznam, { bezDat: nastaveni?.bezDat }))
     : await stahniExport(env, db.uuid, moznosti);
