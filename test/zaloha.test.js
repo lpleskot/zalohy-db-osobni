@@ -5,7 +5,7 @@ import { zalohujVse, STAV_KLIC, PRUBEH_KLIC } from '../src/zaloha.js';
 import { posunDen } from '../src/retence.js';
 import { VELIKOST_CASTI } from '../src/nahrani.js';
 import { upozorneni } from '../src/email.js';
-import { odkazy, odkazyDopredu } from '../src/dotazy.js';
+import { odkazy, odkazyDopredu, spojHodnoty } from '../src/dotazy.js';
 import { preskladej, rozdelPrikazy } from '../scripts/preskladani.js';
 
 const DNES = new Date('2026-09-27T00:17:00Z');
@@ -466,6 +466,35 @@ describe('pořadí tabulek v záloze (odkaz na později založenou tabulku)', ()
       expect(await vsechno(cil, dotaz)).toEqual(await vsechno(zdroj, dotaz));
     }
     await expect(cil.prepare(`INSERT INTO zakazky VALUES (99, 999, 'bez firmy', NULL)`).run()).rejects.toThrow(/FOREIGN KEY/);
+  });
+
+  it('tabulka se 100 sloupci (víc, než unese řetěz ||) se zazálohuje dotazy a obnoví', async () => {
+    /* jako reservations v awam-rezervace-db: široká tabulka s odkazem na později založenou tabulku */
+    const navic = Array.from({ length: 98 }, (_, i) => `s${i + 1}`);
+    const zdroj = env.ZDROJ_SIROKA;
+    await zdroj.batch([
+      `CREATE TABLE siroka (id INTEGER PRIMARY KEY, typ_id INTEGER REFERENCES typy(id), ${navic.map((s) => `${s} TEXT`).join(', ')})`,
+      'CREATE TABLE typy (id INTEGER PRIMARY KEY, nazev TEXT)',
+      `INSERT INTO typy VALUES (1, 'A')`,
+      `INSERT INTO siroka (id, typ_id, s1, s50, s98) VALUES (1, 1, 'první; ''uvozovka''', 'prostředek', 'poslední'), (2, NULL, NULL, 9007199254740993, X'00FF')`,
+    ].map((q) => zdroj.prepare(q)));
+    falesnyUcet({ databaze: [db('siroka-db')], dotazy: { 'siroka-db': zdroj } });
+
+    const beh = await zalohujVse(env, { ted: DNES, pauzaMs: 0 });
+
+    expect(beh.vysledky[0]).toMatchObject({ db: 'siroka-db', ok: true, dotazy: true });
+    const cil = env.CIL_SIROKA;
+    await cil.batch(prikazy(await text('siroka-db/2026-09-27.sql.gz')).map((q) => cil.prepare(q)));
+    const vse = `SELECT id, typ_id, s1, quote(s50) AS s50, hex(s98) AS s98, s2 FROM siroka ORDER BY id`;
+    expect(await vsechno(cil, vse)).toEqual(await vsechno(zdroj, vse));
+    const hex = (s) => [...new TextEncoder().encode(s)].map((b) => b.toString(16).padStart(2, '0')).join('').toUpperCase();
+    expect(await vsechno(cil, vse)).toEqual([
+      { id: 1, typ_id: 1, s1: "první; 'uvozovka'", s50: "'prostředek'", s98: hex('poslední'), s2: null },
+      { id: 2, typ_id: null, s1: null, s50: "'9007199254740993'", s98: '00FF', s2: null },
+    ]);
+    /* hloubka výrazu roste s logaritmem počtu sloupců: u 100 sloupců 7 úrovní závorek */
+    const hloubka = (vyraz) => [...vyraz].reduce(([max, h], c) => (c === '(' ? [Math.max(max, h + 1), h + 1] : c === ')' ? [max, h - 1] : [max, h]), [0, 0])[0];
+    expect(hloubka(spojHodnoty(Array.from({ length: 100 }, (_, i) => `x${i}`)))).toBe(7);
   });
 
   it('skript před obnovou přeskládá zálohu z D1 exportu tak, aby šla nahrát', async () => {

@@ -16,9 +16,19 @@ const INTERNI = /^(sqlite_|_cf_)/;
    Workeru vešly i tabulky s dlouhými texty. */
 const STRANKA_ZNAKU = 4_000_000;
 
+/* Hodnoty řádku spojené čárkou do jednoho textu. Ne řetězem quote(a)||','||quote(b)||…: D1
+   dovolí výraz hloubky nejvýš 100 a řetěz je hluboký dvakrát tolik, kolik má tabulka sloupců
+   (reservations v awam-rezervace-db s 68 sloupci skončila 25. 11. 2026 „Expression tree is too
+   large“). Vyvážený strom v závorkách je hluboký jen podle logaritmu počtu sloupců. */
+export function spojHodnoty(casti) {
+  if (casti.length <= 1) return casti[0];
+  const pul = Math.ceil(casti.length / 2);
+  return `(${spojHodnoty(casti.slice(0, pul))}||','||${spojHodnoty(casti.slice(pul))})`;
+}
+
 async function* radky(dotaz, nazev, { bezRowid, sRowid }) {
   const sloupce = (await dotaz(`PRAGMA table_info(${ident(nazev)})`)).map((s) => s.name);
-  const hodnoty = sloupce.map((s) => `quote(${ident(s)})`).join(`||','||`);
+  const hodnoty = spojHodnoty(sloupce.map((s) => `quote(${ident(s)})`));
   const zacatek = `INSERT INTO ${ident(nazev)}(${sRowid ? 'rowid,' : ''}${sloupce.map(ident).join(',')}) VALUES(`;
   let limit = 100;
   let offset = 0;

@@ -18,6 +18,7 @@ export default defineConfig({
            později založenou tabulku); cíl: obnova ze zálohy. */
         d1Databases: [
           'ZDROJ', 'CIL', 'ZDROJ_CASTECNA', 'CIL_CASTECNA', 'ZDROJ_PORADI', 'CIL_PORADI', 'CIL_SKRIPT', 'CIL_PRESKLADANA',
+          'ZDROJ_SIROKA', 'CIL_SIROKA',
         ],
       },
     }),
