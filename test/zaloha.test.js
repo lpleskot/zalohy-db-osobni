@@ -19,12 +19,16 @@ const sCastecnou = (castecna) => Object.create(env, { CASTECNA_ZALOHA: { value: 
    Export napoprvé hlásí „běží" a hotový je až při dotazu s bookmarkem (jako skutečné API),
    s `hnedHotovo` hned napoprvé. Export databáze z `bezKonce` nedoběhne nikdy, stažení dumpu
    z `pomalyDump` se po prvním kusu zasekne, dokud ho volající nepřeruší. `priExportu(nazev)`
-   se zavolá na začátku každého exportu. Dotaz do databáze z `dotazChyby` skončí chybou API. */
+   se zavolá na začátku každého exportu. Dotaz do databáze z `dotazChyby` skončí chybou API.
+   Chyba exportu z `chyby` přijde až po `zrusitPo[nazev]` dotazech („běží“), každá odpověď
+   na export trvá `zpozdeniExportu` ms. `selzeDotaz(nazev, sql)` vrátí HTTP status, kterým má
+   dotaz selhat, jinak nic. `sql`: dotazy do databází v pořadí, jak přišly, i ty neúspěšné. */
 function falesnyUcet({
   databaze = [], dumpy = {}, chyby = {}, dotazy = {}, dotazChyby = {}, hnedHotovo = false, vypisChyba,
-  bezKonce = [], pomalyDump = [], priExportu,
+  bezKonce = [], pomalyDump = [], priExportu, zrusitPo = {}, zpozdeniExportu = 0, selzeDotaz,
 } = {}) {
-  const volani = { exporty: 0, dotazy: 0, emaily: [] };
+  const volani = { exporty: 0, dotazy: 0, sql: [], emaily: [] };
+  const exportu = {};
   const ok = (result, navic = {}, status = 200) => Response.json({ success: true, errors: [], messages: [], result, ...navic }, { status });
   vi.spyOn(globalThis, 'fetch').mockImplementation(async (vstup, init = {}) => {
     const url = new URL(typeof vstup === 'string' ? vstup : vstup.url);
@@ -41,16 +45,23 @@ function falesnyUcet({
         volani.dotazy++;
         if (dotazChyby[dotazNa]) return Response.json({ success: false, errors: [{ code: 7500, message: dotazChyby[dotazNa] }] }, { status: 500 });
         const { sql, params } = JSON.parse(init.body);
+        volani.sql.push({ db: dotazNa, sql });
+        const status = selzeDotaz?.(dotazNa, sql);
+        if (status) return Response.json({ success: false, errors: [{ code: 7500, message: `chyba ${status}` }] }, { status });
         const results = dotazy[dotazNa] ? (await dotazy[dotazNa].prepare(sql).bind(...(params ?? [])).all()).results : [];
         return ok([{ results, success: true, meta: {} }]);
       }
       const nazev = cesta.match(/^\/d1\/database\/uuid-(.+)\/export$/)?.[1];
       if (nazev) {
         volani.exporty++;
+        exportu[nazev] = (exportu[nazev] ?? 0) + 1;
+        if (zpozdeniExportu) await new Promise((hotovo) => setTimeout(hotovo, zpozdeniExportu));
         const telo = JSON.parse(init.body);
         expect(telo.output_format).toBe('polling');
         if (!telo.current_bookmark) await priExportu?.(nazev);
-        if (chyby[nazev]) return ok({ type: 'export', at_bookmark: 'b1', status: 'error', error: chyby[nazev] });
+        if (chyby[nazev] && exportu[nazev] > (zrusitPo[nazev] ?? 0)) {
+          return ok({ type: 'export', at_bookmark: 'b1', status: 'error', error: chyby[nazev] });
+        }
         const bezi = ok({ type: 'export', at_bookmark: 'b1', status: 'active', messages: [] }, {}, 202);
         if (bezKonce.includes(nazev) || (!telo.current_bookmark && !hnedHotovo)) return bezi;
         if (telo.current_bookmark) expect(telo.current_bookmark).toBe('b1');
@@ -546,6 +557,103 @@ const SCHEMA_K2 = [
    END`,
   `CREATE VIEW denik_firmy AS SELECT f.nazev, d.castka FROM denik d JOIN firmy f ON f.id = d.firma_id`,
 ];
+
+describe('velká databáze s provozem i v noci (ZALOHA_DOTAZY, k2-tas-db)', () => {
+  it('jde dotazy po velkých stránkách podle klíče, export se nespustí; obnova vrátí všechna data', async () => {
+    const zdroj = env.ZDROJ_VELKA;
+    await zdroj.batch([
+      'CREATE TABLE pripady (id INTEGER PRIMARY KEY, vec TEXT NOT NULL)',
+      'CREATE TABLE kroky (id INTEGER PRIMARY KEY, pripad_id INTEGER NOT NULL, nazev TEXT, stav TEXT)',
+      'CREATE INDEX kroky_pripad ON kroky (pripad_id)',
+      /* jako promenne v k2-tas-db: WITHOUT ROWID se složeným klíčem */
+      'CREATE TABLE promenne (pripad_id INTEGER NOT NULL, promenna_id TEXT NOT NULL, text TEXT, PRIMARY KEY (pripad_id, promenna_id)) WITHOUT ROWID',
+      `INSERT INTO pripady VALUES (1, 'Faktura; ''první'''), (2, 'Smlouva')`,
+      `WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 30000)
+         INSERT INTO kroky SELECT x, x % 2 + 1, 'krok ' || x, CASE WHEN x % 7 = 0 THEN NULL ELSE 'hotovo' END FROM n`,
+      `WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 250)
+         INSERT INTO promenne SELECT x % 3, 'p''' || x, 'hodnota ' || x FROM n`,
+      `INSERT INTO promenne VALUES (9007199254740993, 'Žluť', 'velké číslo'), (-1, '', NULL)`,
+    ].map((q) => zdroj.prepare(q)));
+    /* první stránka kroků dvakrát spadne na chybu serveru, třetí pokus projde */
+    let vypadku = 0;
+    const ucet = falesnyUcet({
+      databaze: [db('a-db'), db('tas-db', 1_165_053_952)],
+      dumpy: { 'a-db': 'SQL' },
+      dotazy: { 'tas-db': zdroj },
+      chyby: { 'tas-db': 'export se tu nemá spustit' },
+      hnedHotovo: true,
+      selzeDotaz: (nazev, sql) => nazev === 'tas-db' && /FROM "kroky" ORDER BY/.test(sql) && vypadku++ < 2 && 503,
+    });
+    const prostredi = Object.create(env, { ZALOHA_DOTAZY: { value: ['tas-db'] } });
+
+    const beh = await zalohujVse(prostredi, { ted: DNES, pauzaMs: 0 });
+
+    expect(beh.vysledky.map((v) => [v.db, v.ok, v.dotazy ?? false])).toEqual([['a-db', true, false], ['tas-db', true, true]]);
+    expect(ucet.exporty).toBe(1); /* jen a-db */
+    const strany = (tabulka) => ucet.sql.filter((d) => d.db === 'tas-db' && d.sql.includes(`FROM "${tabulka}"`) && /LIMIT/.test(d.sql));
+    /* 30 000 řádků ve dvou stránkách (první má 100 řádků, po 1000 by jich bylo 31) a dva
+       neúspěšné pokusy o první */
+    expect(strany('kroky')).toHaveLength(4);
+    expect(strany('promenne')).toHaveLength(2);
+    /* další stránka navazuje za posledním klíčem první (100. řádek je (1, 'p''136')) */
+    expect(strany('promenne')[1].sql).toContain(`WHERE ("pripad_id", "promenna_id") > (1, 'p''136') ORDER BY "pripad_id", "promenna_id" LIMIT`);
+    expect(ucet.sql.some((d) => /OFFSET/.test(d.sql))).toBe(false);
+    const sql = await text('tas-db/2026-09-27.sql.gz');
+    expect(sql.match(/^INSERT INTO "kroky"/gm)).toHaveLength(30000);
+
+    const cil = env.CIL_VELKA;
+    await cil.batch(prikazy(sql).map((q) => cil.prepare(q)));
+    for (const dotaz of [
+      'SELECT * FROM pripady ORDER BY id',
+      'SELECT count(*) AS n, sum(id) AS id, sum(pripad_id) AS pripad, sum(length(nazev)) AS nazev, count(stav) AS stav FROM kroky',
+      'SELECT * FROM kroky WHERE id IN (1, 7, 29999, 30000) ORDER BY id',
+      'SELECT quote(pripad_id) AS pripad_id, promenna_id, text FROM promenne ORDER BY pripad_id, promenna_id',
+      `SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'kroky_pripad'`,
+    ]) {
+      expect(await vsechno(cil, dotaz)).toEqual(await vsechno(zdroj, dotaz));
+    }
+    expect(await vsechno(cil, 'SELECT count(*) AS n FROM promenne')).toEqual([{ n: 252 }]);
+  });
+
+  it('chyba SQL se neopakuje, záloha databáze skončí chybou', async () => {
+    const zdroj = env.ZDROJ_VELKA;
+    await zdroj.prepare('CREATE TABLE IF NOT EXISTS kroky (id INTEGER PRIMARY KEY)').run();
+    const ucet = falesnyUcet({
+      databaze: [db('tas-db')],
+      dotazy: { 'tas-db': zdroj },
+      selzeDotaz: (nazev, sql) => /FROM "kroky"/.test(sql) && 400,
+    });
+
+    const beh = await zalohujVse(Object.create(env, { ZALOHA_DOTAZY: { value: ['tas-db'] } }), { ted: DNES, pauzaMs: 0 });
+
+    expect(beh.vysledky).toEqual([{ db: 'tas-db', ok: false, chyba: 'chyba 400' }]);
+    expect(ucet.sql.filter((d) => d.sql.includes('FROM "kroky"'))).toHaveLength(1);
+    expect(await env.ZALOHY.head('tas-db/2026-09-27.sql.gz')).toBeNull();
+  });
+
+  it('zrušený export: v chybě i dotazy na průběh; po pomalé odpovědi se ptá hned', async () => {
+    falesnyUcet({
+      databaze: [db('velka-db', 1_165_053_952)],
+      bezKonce: ['velka-db'],
+      chyby: { 'velka-db': 'Cancelled due to no poll() received in 15000ms.' },
+      zrusitPo: { 'velka-db': 3 },
+      zpozdeniExportu: 150,
+    });
+
+    const od = Date.now();
+    const beh = await zalohujVse(env, { ted: DNES, pauzaMs: 150 });
+
+    /* 4 odpovědi po 150 ms bez pauzy navíc; s pauzou 150 ms po každé by to bylo přes 1 s */
+    expect(Date.now() - od).toBeLessThan(900);
+    expect(beh.vysledky).toEqual([{
+      db: 'velka-db',
+      ok: false,
+      chyba: expect.stringMatching(
+        /^Export selhal: Cancelled due to no poll\(\) received in 15000ms\. Dotazů na průběh: 4 za [01] s, nejdelší odpověď 0,[12] s\. Databáze má 1,17 GB\.$/,
+      ),
+    }]);
+  });
+});
 
 describe('částečná záloha (CASTECNA_ZALOHA)', () => {
   it('celé schéma, data bez vyjmenovaných tabulek; jde obnovit do prázdné databáze', async () => {

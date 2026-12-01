@@ -1,6 +1,7 @@
 /* Záloha dotazy přes API: databáze, kterou D1 export neumí (virtuální tabulka, fulltext FTS5),
    databáze, jejíž export by nešel nahrát (odkaz na později založenou tabulku, viz odkazyDopredu),
-   a částečná záloha (CASTECNA_ZALOHA), ve které vybrané tabulky zůstanou bez dat.
+   databáze z ZALOHA_DOTAZY, kterou by export blokoval na minuty, a částečná záloha
+   (CASTECNA_ZALOHA), ve které vybrané tabulky zůstanou bez dat.
    Skládá se SQL jako u sqlite3 .dump: schéma ze sqlite_master, data tabulek po stránkách,
    hodnoty přes quote() (texty, čísla i bloby přesně, bez převodu přes JSON). Nejdřív se
    založí všechny tabulky a teprve pak jdou data, tabulka, na kterou se odkazuje, dřív než ta,
@@ -13,8 +14,12 @@
 const ident = (nazev) => `"${String(nazev).replaceAll('"', '""')}"`;
 const INTERNI = /^(sqlite_|_cf_)/;
 /* Cílová velikost jedné stránky dat — počet řádků se podle ní upravuje, aby se do paměti
-   Workeru vešly i tabulky s dlouhými texty. */
+   Workeru vešly i tabulky s dlouhými texty. Strop řádků je vysoký kvůli tabulkám s miliony
+   krátkých řádků: k2-tas-db má 7,5 milionu řádků a po 1000 by to bylo 7500 dotazů, ty se do
+   14 minut běhu ani do limitu API (1200 dotazů za 5 minut) nevejdou. Stránka 20 000 řádků
+   (4 MB) tam v D1 trvá kolem 0,1 s (prosinec 2026). */
 const STRANKA_ZNAKU = 4_000_000;
+export const STRANKA_RADKU = 50_000;
 
 /* Hodnoty řádku spojené čárkou do jednoho textu. Ne řetězem quote(a)||','||quote(b)||…: D1
    dovolí výraz hloubky nejvýš 100 a řetěz je hluboký dvakrát tolik, kolik má tabulka sloupců
@@ -26,30 +31,35 @@ export function spojHodnoty(casti) {
   return `(${spojHodnoty(casti.slice(0, pul))}||','||${spojHodnoty(casti.slice(pul))})`;
 }
 
+/* Řádky tabulky jako příkazy INSERT po stránkách. Stránkuje se podle klíče (rowid, u tabulky
+   WITHOUT ROWID primární klíč), ne OFFSETem: ten každou stránkou čte znovu všechny předchozí
+   řádky, u promenne v k2-tas-db průměrně 1,5 milionu řádků na stránku. Poslední klíč jde do
+   dalšího dotazu jako literál z quote(), takže sedí typ, velká čísla i bloby. */
 async function* radky(dotaz, nazev, { bezRowid, sRowid }) {
-  const sloupce = (await dotaz(`PRAGMA table_info(${ident(nazev)})`)).map((s) => s.name);
+  const info = await dotaz(`PRAGMA table_info(${ident(nazev)})`);
+  const sloupce = info.map((s) => s.name);
   const hodnoty = spojHodnoty(sloupce.map((s) => `quote(${ident(s)})`));
+  const klic = bezRowid ? info.filter((s) => s.pk > 0).sort((a, b) => a.pk - b.pk).map((s) => ident(s.name)) : ['rowid'];
+  if (!klic.length) throw new Error(`Tabulka ${nazev} nemá primární klíč, podle kterého by šlo stránkovat.`);
+  const poradi = klic.join(', ');
+  const vyber = klic.map((k, i) => `quote(${k}) AS k${i}`).join(', ');
   const zacatek = `INSERT INTO ${ident(nazev)}(${sRowid ? 'rowid,' : ''}${sloupce.map(ident).join(',')}) VALUES(`;
   let limit = 100;
-  let offset = 0;
   let posledni = null;
   for (;;) {
-    const strana = bezRowid
-      ? await dotaz(`SELECT ${hodnoty} AS v FROM ${ident(nazev)} LIMIT ${limit} OFFSET ${offset}`)
-      : await dotaz(
-          `SELECT CAST(rowid AS TEXT) AS r, ${hodnoty} AS v FROM ${ident(nazev)}` +
-            `${posledni === null ? '' : ' WHERE rowid > CAST(? AS INTEGER)'} ORDER BY rowid LIMIT ${limit}`,
-          posledni === null ? [] : [posledni],
-        );
+    const za = !posledni ? '' : klic.length === 1 ? ` WHERE ${klic[0]} > ${posledni[0]}` : ` WHERE (${poradi}) > (${posledni.join(', ')})`;
+    const strana = await dotaz(`SELECT ${vyber}, ${hodnoty} AS v FROM ${ident(nazev)}${za} ORDER BY ${poradi} LIMIT ${limit}`);
     let znaku = 0;
-    for (const r of strana) {
+    /* Celá stránka jedním kusem: po řádcích by to u milionů řádků byly miliony kusů proudu
+       a gzipu, a to stojí CPU. */
+    const kus = strana.map((r) => {
       znaku += r.v.length;
-      yield `${zacatek}${sRowid ? `${r.r},` : ''}${r.v});\n`;
-    }
+      return `${zacatek}${sRowid ? `${r.k0},` : ''}${r.v});\n`;
+    });
+    if (kus.length) yield kus.join('');
     if (strana.length < limit) return;
-    offset += strana.length;
-    posledni = strana.at(-1).r;
-    limit = Math.max(1, Math.min(1000, Math.floor((limit * STRANKA_ZNAKU) / Math.max(znaku, 1))));
+    posledni = klic.map((_, i) => strana.at(-1)[`k${i}`]);
+    limit = Math.max(1, Math.min(STRANKA_RADKU, Math.floor((limit * STRANKA_ZNAKU) / Math.max(znaku, 1))));
   }
 }
 

@@ -68,6 +68,18 @@ d1-zalohy/                         bucket (EEUR)
   to pozná ze `sqlite_master` a takovou databázi zazálohuje také **dotazy**. Ty od 24. 11. 2026
   zakládají nejdřív všechny tabulky a data řadí tak, aby tabulka, na kterou se odkazuje, šla
   první. Na osobním účtu se to 24. 11. 2026 netýkalo žádné databáze, na PLEGI 13.
+- **Velká databáze s provozem i v noci**: databáze vyjmenované v `ZALOHA_DOTAZY` ve
+  `wrangler.toml` se zálohují vždy **dotazy**, ne exportem, který by je na minuty zablokoval.
+  Na PLEGI je tam `k2-tas-db` (1,17 GB), jejíž export D1 1. 12. 2026 zrušil ve všech třech
+  nočních pokusech. Na osobním účtu žádná taková databáze není. Záloha dotazy není snímek jednoho
+  okamžiku, patří sem proto jen databáze bez cizích klíčů nebo bez nočních zápisů. Řádek zapsaný
+  během zálohy by jinak mohl odkazovat na řádek, který v ní chybí, a import by neprošel.
+- Záloha dotazy stránkuje podle klíče (rowid, u tabulek WITHOUT ROWID primární klíč), každá
+  stránka tak čte jen svoje řádky. Dotaz, který se zasekne nebo skončí chybou sítě či serveru, se
+  dvakrát zopakuje. API občas odpoví až po desítkách sekund nebo vrátí „internal error“. Chyba
+  SQL se neopakuje.
+- Když D1 zruší export, je v chybě i počet dotazů na průběh a nejdelší odpověď. Dlouhá odpověď
+  znamená zdržení u nás nebo v API, samé krátké odpovědi zrušení v D1.
 
 ## Částečná záloha
 
@@ -164,8 +176,10 @@ npm test   # vitest ve workerd s lokálním R2; Cloudflare API, export i Resend 
 - `src/index.js`: cron (tři pokusy, e-mail po posledním, ranní kontrola) a správa přes HTTP
 - `src/zaloha.js`: výpis databází (od nejmenší, částečné zálohy první), export s průběžným
   dotazováním, limit běhu, uložení, retence, `_stav.json` a `_prubeh.json`, nastavení částečné zálohy
+  a `ZALOHA_DOTAZY`
 - `src/dotazy.js`: záloha dotazy pro databáze s virtuální tabulkou, kterou D1 export neumí,
-  s odkazem na později založenou tabulku a pro částečnou zálohu (tabulky z `bezDat` bez dat)
+  s odkazem na později založenou tabulku, pro databáze z `ZALOHA_DOTAZY` a pro částečnou zálohu
+  (tabulky z `bezDat` bez dat)
 - `scripts/preskladej-zalohu.mjs`, `scripts/preskladani.js`: přeskládání starší zálohy před obnovou
 - `src/nahrani.js`: gzip proud do R2 po částech (multipart), bez načtení do paměti
 - `src/retence.js`: co smazat, pražské datum

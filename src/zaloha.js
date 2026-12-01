@@ -27,6 +27,13 @@ const sLimitem = (konecBehu, ms) => (konecBehu ? AbortSignal.any([konecBehu, Abo
 
 const sVelikosti = (chyba, db, castecna) =>
   db.file_size >= VELKA_DB && !castecna ? `${chyba} Databáze má ${(db.file_size / 1e9).toFixed(2).replace('.', ',')} GB.` : chyba;
+const sekundy = (ms) => `${(ms / 1000).toFixed(1).replace('.', ',')} s`;
+const veta = (text) => (/[.!?]$/.test(text) ? text : `${text}.`);
+
+/* Databáze z ZALOHA_DOTAZY (wrangler.toml) jdou vždy dotazy, ne exportem: velké databáze
+   s provozem i v noci, které by export blokoval na minuty. U k2-tas-db (1,17 GB, úlohy každou
+   minutu) export D1 1. 12. 2026 zrušil ve všech třech nočních pokusech. */
+const vzdyDotazy = (env, nazev) => Array.isArray(env.ZALOHA_DOTAZY) && env.ZALOHA_DOTAZY.includes(nazev);
 
 /* Částečná záloha (var CASTECNA_ZALOHA ve wrangler.toml): celé schéma, ale tabulky z `bezDat`
    bez dat. Jsou to kopie dat z jiného systému nebo výpočty, které jde kdykoli znovu načíst.
@@ -56,7 +63,7 @@ async function cfApi(env, cesta, telo, konecBehu) {
   });
   const data = await res.json().catch(() => null);
   if (!res.ok || !data?.success) {
-    throw new Error(data?.errors?.[0]?.message ?? `Cloudflare API: HTTP ${res.status}`);
+    throw Object.assign(new Error(data?.errors?.[0]?.message ?? `Cloudflare API: HTTP ${res.status}`), { status: res.status });
   }
   return data;
 }
@@ -71,29 +78,54 @@ export async function seznamDatabazi(env) {
 }
 
 /* Export běží na straně D1 a databáze po tu dobu neodpovídá na dotazy — proto v noci a jedna
-   po druhé. Dokud export průběžně nedotazujeme, sám se zruší, takže se čeká tady, ne v dalším
-   běhu. Vrací odkaz ke stažení SQL (platí hodinu). */
+   po druhé. Když na průběh exportu 15 s nepřijde dotaz, D1 ho sám zruší („Cancelled due to no
+   poll() received in 15000ms“), takže se čeká tady, ne v dalším běhu. Další dotaz jde nejdřív
+   `pauzaMs` po předchozím, po pomalé odpovědi hned (jako wrangler). Vrací odkaz ke stažení SQL
+   (platí hodinu). */
 async function exportuj(env, uuid, { pauzaMs = 1000, maxMs = 10 * 60_000, konecBehu } = {}) {
-  const konec = Date.now() + maxMs;
+  const zacatek = Date.now();
   let telo = { output_format: 'polling' };
+  let dotazu = 0;
+  let nejdelsi = 0;
   for (;;) {
+    const od = Date.now();
     const { result: r } = await cfApi(env, `/d1/database/${uuid}/export`, telo, konecBehu);
+    const trvani = Date.now() - od;
+    dotazu++;
+    nejdelsi = Math.max(nejdelsi, trvani);
     const odkaz = r?.result?.signed_url ?? r?.signed_url;
     if (odkaz) return odkaz;
-    if (r?.status === 'error' || r?.error) throw new Error(`Export selhal: ${r.error ?? 'bez popisu'}`);
+    if (r?.status === 'error' || r?.error) {
+      const chyba = `Export selhal: ${r.error ?? 'bez popisu'}`;
+      /* U exportu, který už běžel, i jak často se na průběh ptal: pozná se z toho, jestli byla
+         mezera mezi dotazy u nás, nebo export zastavila D1. */
+      if (dotazu === 1) throw new Error(chyba);
+      throw new Error(`${veta(chyba)} Dotazů na průběh: ${dotazu} za ${Math.round((Date.now() - zacatek) / 1000)} s, nejdelší odpověď ${sekundy(nejdelsi)}.`);
+    }
     if (r?.status === 'complete') throw new Error('Export doběhl bez odkazu ke stažení.');
     if (!r?.at_bookmark) throw new Error('Export: API nevrátilo at_bookmark.');
-    if (Date.now() > konec) throw new Error(`Export nedoběhl do ${Math.round(maxMs / 60_000)} min.`);
+    if (Date.now() - zacatek > maxMs) throw new Error(`Export nedoběhl do ${Math.round(maxMs / 60_000)} min.`);
     telo = { output_format: 'polling', current_bookmark: r.at_bookmark };
-    await new Promise((hotovo) => setTimeout(hotovo, pauzaMs));
+    await new Promise((hotovo) => setTimeout(hotovo, Math.max(0, pauzaMs - trvani)));
     konecBehu?.throwIfAborted();
   }
 }
 
-/* Jeden dotaz přes API (/query); vrací řádky jako objekty. */
-async function cfDotaz(env, uuid, sql, params = [], konecBehu) {
-  const { result } = await cfApi(env, `/d1/database/${uuid}/query`, { sql, params }, konecBehu);
-  return result?.[0]?.results ?? [];
+/* Jeden dotaz přes API (/query); vrací řádky jako objekty. Čtení se dvakrát zopakuje, když se
+   zasekne nebo skončí chybou sítě či serveru: API občas odpoví až po desítkách sekund (45 s při
+   zkoušce zálohy k2-tas-db 1. 12. 2026, v D1 přitom dotaz trval desetinu sekundy). Chyba SQL
+   (HTTP 4xx) se neopakuje, dopadla by stejně. */
+async function cfDotaz(env, uuid, sql, params = [], { konecBehu, pauzaMs = 1000 } = {}) {
+  for (let pokus = 1; ; pokus++) {
+    try {
+      const { result } = await cfApi(env, `/d1/database/${uuid}/query`, { sql, params }, konecBehu);
+      return result?.[0]?.results ?? [];
+    } catch (err) {
+      const docasna = !(err?.status >= 400 && err.status < 500 && err.status !== 429);
+      if (pokus >= 3 || !docasna || konecBehu?.aborted) throw err;
+      await new Promise((hotovo) => setTimeout(hotovo, pauzaMs * pokus));
+    }
+  }
 }
 
 async function stahniExport(env, uuid, moznosti) {
@@ -105,14 +137,15 @@ async function stahniExport(env, uuid, moznosti) {
 
 /* Dotazy (src/dotazy.js) se zálohuje: databáze s virtuální tabulkou (fulltext FTS5), kterou
    D1 export odmítne celou; databáze, ve které tabulka odkazuje na tabulku založenou až po ní,
-   protože export ukládá tabulky v pořadí sqlite_master a nešel by nahrát; a částečná záloha.
-   Ostatní exportem, ten je rychlejší a je to snímek jednoho okamžiku. */
+   protože export ukládá tabulky v pořadí sqlite_master a nešel by nahrát; databáze
+   z ZALOHA_DOTAZY a částečná záloha. Ostatní exportem, ten je snímek jednoho okamžiku. */
 async function zalohujDatabazi(env, db, klic, { castecna: nastaveni, ...moznosti }) {
   if (nastaveni?.chyba) throw new Error(nastaveni.chyba);
-  const dotaz = (sql, params) => cfDotaz(env, db.uuid, sql, params, moznosti.konecBehu);
+  const dotaz = (sql, params) => cfDotaz(env, db.uuid, sql, params, moznosti);
   const seznam = await dotaz('PRAGMA table_list');
   const dotazy =
     Boolean(nastaveni) ||
+    vzdyDotazy(env, db.name) ||
     seznam.some((t) => t.type === 'virtual') ||
     odkazyDopredu(await dotaz("SELECT name, sql FROM sqlite_master WHERE type = 'table' AND sql IS NOT NULL ORDER BY rowid")).length > 0;
   const zdroj = dotazy
