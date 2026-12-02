@@ -5,7 +5,7 @@ import { zalohujVse, STAV_KLIC, PRUBEH_KLIC } from '../src/zaloha.js';
 import { posunDen } from '../src/retence.js';
 import { VELIKOST_CASTI } from '../src/nahrani.js';
 import { upozorneni } from '../src/email.js';
-import { odkazy, odkazyDopredu, spojHodnoty } from '../src/dotazy.js';
+import { odkazy, odkazyDopredu, spojHodnoty, sqlDotazy, KUS_ZNAKU } from '../src/dotazy.js';
 import { preskladej, rozdelPrikazy } from '../scripts/preskladani.js';
 
 const DNES = new Date('2026-09-27T00:17:00Z');
@@ -574,7 +574,7 @@ describe('velká databáze s provozem i v noci (ZALOHA_DOTAZY, k2-tas-db)', () =
          INSERT INTO promenne SELECT x % 3, 'p''' || x, 'hodnota ' || x FROM n`,
       `INSERT INTO promenne VALUES (9007199254740993, 'Žluť', 'velké číslo'), (-1, '', NULL)`,
     ].map((q) => zdroj.prepare(q)));
-    /* první stránka kroků dvakrát spadne na chybu serveru, třetí pokus projde */
+    /* první stránka kroků čtyřikrát spadne (chyba serveru, přetížení 429), pátý pokus projde */
     let vypadku = 0;
     const ucet = falesnyUcet({
       databaze: [db('a-db'), db('tas-db', 1_165_053_952)],
@@ -582,7 +582,7 @@ describe('velká databáze s provozem i v noci (ZALOHA_DOTAZY, k2-tas-db)', () =
       dotazy: { 'tas-db': zdroj },
       chyby: { 'tas-db': 'export se tu nemá spustit' },
       hnedHotovo: true,
-      selzeDotaz: (nazev, sql) => nazev === 'tas-db' && /FROM "kroky" ORDER BY/.test(sql) && vypadku++ < 2 && 503,
+      selzeDotaz: (nazev, sql) => nazev === 'tas-db' && /FROM "kroky" ORDER BY/.test(sql) && vypadku++ < 4 && (vypadku % 2 ? 503 : 429),
     });
     const prostredi = Object.create(env, { ZALOHA_DOTAZY: { value: ['tas-db'] } });
 
@@ -591,9 +591,10 @@ describe('velká databáze s provozem i v noci (ZALOHA_DOTAZY, k2-tas-db)', () =
     expect(beh.vysledky.map((v) => [v.db, v.ok, v.dotazy ?? false])).toEqual([['a-db', true, false], ['tas-db', true, true]]);
     expect(ucet.exporty).toBe(1); /* jen a-db */
     const strany = (tabulka) => ucet.sql.filter((d) => d.db === 'tas-db' && d.sql.includes(`FROM "${tabulka}"`) && /LIMIT/.test(d.sql));
-    /* 30 000 řádků ve dvou stránkách (první má 100 řádků, po 1000 by jich bylo 31) a dva
-       neúspěšné pokusy o první */
-    expect(strany('kroky')).toHaveLength(4);
+    const limity = (tabulka) => strany(tabulka).map((d) => Number(d.sql.match(/LIMIT (\d+)$/)[1]));
+    /* 30 000 řádků v pěti stránkách, počet řádků roste nejvýš čtyřnásobně (po 1000 řádcích by
+       to bylo 31 stránek), před nimi čtyři neúspěšné pokusy o první */
+    expect(limity('kroky')).toEqual([100, 100, 100, 100, 100, 400, 1600, 6400, 25600]);
     expect(strany('promenne')).toHaveLength(2);
     /* další stránka navazuje za posledním klíčem první (100. řádek je (1, 'p''136')) */
     expect(strany('promenne')[1].sql).toContain(`WHERE ("pripad_id", "promenna_id") > (1, 'p''136') ORDER BY "pripad_id", "promenna_id" LIMIT`);
@@ -613,6 +614,68 @@ describe('velká databáze s provozem i v noci (ZALOHA_DOTAZY, k2-tas-db)', () =
       expect(await vsechno(cil, dotaz)).toEqual(await vsechno(zdroj, dotaz));
     }
     expect(await vsechno(cil, 'SELECT count(*) AS n FROM promenne')).toEqual([{ n: 252 }]);
+  });
+
+  it('stránka jde do proudu po kusech kolem 1 MB, příkaz se mezi kusy nerozdělí', async () => {
+    const zdroj = env.ZDROJ_KUSY;
+    await zdroj.batch([
+      'CREATE TABLE zpravy (id INTEGER PRIMARY KEY, text TEXT)',
+      /* 3000 řádků po tisíci znacích: stránka 1600 řádků má přes 1,6 milionu znaků */
+      `WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 3000)
+         INSERT INTO zpravy SELECT x, 'zpráva ' || x || ' ' || replace(hex(zeroblob(500)), '0', 'ž') FROM n`,
+    ].map((q) => zdroj.prepare(q)));
+    let stranek = 0;
+    const dotaz = async (sql) => {
+      if (/LIMIT \d+$/.test(sql)) stranek++;
+      return (await zdroj.prepare(sql).all()).results;
+    };
+    const kusy = [];
+    for await (const kus of sqlDotazy(dotaz, await dotaz('PRAGMA table_list'))) kusy.push(kus);
+
+    const data = kusy.filter((k) => k.startsWith('INSERT INTO "zpravy"'));
+    expect(data.length).toBeGreaterThan(stranek);
+    for (const kus of data) {
+      expect(kus.length).toBeLessThan(KUS_ZNAKU + 1100);
+      expect(kus.endsWith(');\n')).toBe(true);
+    }
+    const id = [...data.join('').matchAll(/^INSERT INTO "zpravy"\("id","text"\) VALUES\((\d+),/gm)].map((m) => Number(m[1]));
+    expect(id).toEqual(Array.from({ length: 3000 }, (_, i) => i + 1));
+  });
+
+  it('odpověď přes limit se načte znovu s osminou řádků; řádek větší než limit je chyba', async () => {
+    const zdroj = env.ZDROJ_LIMIT;
+    await zdroj.batch([
+      'CREATE TABLE prilohy (id INTEGER PRIMARY KEY, obsah TEXT)',
+      /* prvních 100 řádků krátkých, další po 3000 znacích: druhá stránka (400 řádků) má 1,2 MB */
+      `WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 1000)
+         INSERT INTO prilohy SELECT x, CASE WHEN x <= 100 THEN 'krátká ' || x ELSE replace(hex(zeroblob(1500)), '0', 'x') END FROM n`,
+    ].map((q) => zdroj.prepare(q)));
+    const obri = env.ZDROJ_OBRI;
+    await obri.batch([
+      'CREATE TABLE soubory (id INTEGER PRIMARY KEY, obsah TEXT)',
+      `INSERT INTO soubory VALUES (1, replace(hex(zeroblob(300000)), '0', 'x'))`,
+    ].map((q) => obri.prepare(q)));
+    const ucet = falesnyUcet({ databaze: [db('limit-db'), db('obri-db')], dotazy: { 'limit-db': zdroj, 'obri-db': obri } });
+    const prostredi = Object.create(env, { ZALOHA_DOTAZY: { value: ['limit-db', 'obri-db'] } });
+
+    const beh = await zalohujVse(prostredi, { ted: DNES, pauzaMs: 0, maxOdpoved: 500_000 });
+
+    expect(beh.vysledky.map((v) => [v.db, v.ok, v.chyba])).toEqual([
+      ['limit-db', true, undefined],
+      ['obri-db', false, 'Odpověď API je větší než 0,5 MB.'],
+    ]);
+    const limity = (tabulka) =>
+      ucet.sql.filter((d) => d.sql.includes(`FROM "${tabulka}"`) && /LIMIT/.test(d.sql)).map((d) => Number(d.sql.match(/LIMIT (\d+)$/)[1]));
+    /* druhá stránka (400 dlouhých řádků) přes limit, znovu s 50 řádky */
+    expect(limity('prilohy').slice(0, 3)).toEqual([100, 400, 50]);
+    /* jediný řádek přes limit: 100, 12, 1 řádek a konec, žádné opakování stejného dotazu */
+    expect(limity('soubory')).toEqual([100, 12, 1]);
+    expect(await env.ZALOHY.head('obri-db/2026-09-27.sql.gz')).toBeNull();
+
+    const cil = env.CIL_LIMIT;
+    await cil.batch(prikazy(await text('limit-db/2026-09-27.sql.gz')).map((q) => cil.prepare(q)));
+    const kontrola = 'SELECT count(*) AS n, sum(id) AS id, sum(length(obsah)) AS delka, max(obsah) AS posledni FROM prilohy';
+    expect(await vsechno(cil, kontrola)).toEqual(await vsechno(zdroj, kontrola));
   });
 
   it('chyba SQL se neopakuje, záloha databáze skončí chybou', async () => {

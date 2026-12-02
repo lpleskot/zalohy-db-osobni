@@ -13,13 +13,24 @@
 
 const ident = (nazev) => `"${String(nazev).replaceAll('"', '""')}"`;
 const INTERNI = /^(sqlite_|_cf_)/;
-/* Cílová velikost jedné stránky dat — počet řádků se podle ní upravuje, aby se do paměti
-   Workeru vešly i tabulky s dlouhými texty. Strop řádků je vysoký kvůli tabulkám s miliony
-   krátkých řádků: k2-tas-db má 7,5 milionu řádků a po 1000 by to bylo 7500 dotazů, ty se do
-   14 minut běhu ani do limitu API (1200 dotazů za 5 minut) nevejdou. Stránka 20 000 řádků
-   (4 MB) tam v D1 trvá kolem 0,1 s (prosinec 2026). */
-const STRANKA_ZNAKU = 4_000_000;
+/* Cílová velikost jedné stránky dat (znaků hodnot) — počet řádků se podle ní upravuje, aby se
+   do paměti Workeru (128 MB) vešly i tabulky s dlouhými texty. Strop řádků je vysoký kvůli
+   tabulkám s miliony krátkých řádků: k2-tas-db má 8,7 milionu řádků a po 1000 by to bylo 8700
+   dotazů, ty se do 14 minut běhu ani do limitu API (1200 dotazů za 5 minut) nevejdou. Stránka
+   20 000 řádků tam v D1 trvá kolem 0,1 s (prosinec 2026).
+   Velikost další stránky se odhaduje z předchozí, a ta o dalších řádcích nic neříká:
+   v zmeny_promennych v k2-tas-db je po krátkých řádcích shluk tisíce řádků po 40–80 kB. Stránka
+   24 724 řádků tam měla 45 MB a 2. 12. 2026 s ní záloha přetekla paměť Workeru (158 MB ze
+   128 MB). Počet řádků proto mezi stránkami nejvýš zečtyřnásobí a odpověď větší než
+   MAX_ODPOVED (zaloha.js) se načte znovu s osminou řádků. */
+const STRANKA_ZNAKU = 2_000_000;
 export const STRANKA_RADKU = 50_000;
+const RUST_STRANKY = 4;
+/* Do proudu jde stránka po kusech kolem 1 MB, ne jedním textem: SQL stránky je i s INSERT INTO
+   a názvy sloupců dvakrát větší než odpověď API a jedním textem by bylo v paměti několikrát
+   (text, zakódované bajty, fronta proudu a gzip). Kus po řádcích by zase u milionů řádků
+   znamenal miliony kusů proudu a gzipu, a to stojí CPU. */
+export const KUS_ZNAKU = 1_000_000;
 
 /* Hodnoty řádku spojené čárkou do jednoho textu. Ne řetězem quote(a)||','||quote(b)||…: D1
    dovolí výraz hloubky nejvýš 100 a řetěz je hluboký dvakrát tolik, kolik má tabulka sloupců
@@ -48,18 +59,32 @@ async function* radky(dotaz, nazev, { bezRowid, sRowid }) {
   let posledni = null;
   for (;;) {
     const za = !posledni ? '' : klic.length === 1 ? ` WHERE ${klic[0]} > ${posledni[0]}` : ` WHERE (${poradi}) > (${posledni.join(', ')})`;
-    const strana = await dotaz(`SELECT ${vyber}, ${hodnoty} AS v FROM ${ident(nazev)}${za} ORDER BY ${poradi} LIMIT ${limit}`);
+    let strana;
+    try {
+      strana = await dotaz(`SELECT ${vyber}, ${hodnoty} AS v FROM ${ident(nazev)}${za} ORDER BY ${poradi} LIMIT ${limit}`);
+    } catch (err) {
+      if (!err?.prilisVelka || limit === 1) throw err;
+      limit = Math.max(1, Math.floor(limit / 8));
+      continue;
+    }
     let znaku = 0;
-    /* Celá stránka jedním kusem: po řádcích by to u milionů řádků byly miliony kusů proudu
-       a gzipu, a to stojí CPU. */
-    const kus = strana.map((r) => {
+    let kus = [];
+    let delka = 0;
+    for (const r of strana) {
+      const prikaz = `${zacatek}${sRowid ? `${r.k0},` : ''}${r.v});\n`;
       znaku += r.v.length;
-      return `${zacatek}${sRowid ? `${r.k0},` : ''}${r.v});\n`;
-    });
+      kus.push(prikaz);
+      delka += prikaz.length;
+      if (delka >= KUS_ZNAKU) {
+        yield kus.join('');
+        kus = [];
+        delka = 0;
+      }
+    }
     if (kus.length) yield kus.join('');
     if (strana.length < limit) return;
     posledni = klic.map((_, i) => strana.at(-1)[`k${i}`]);
-    limit = Math.max(1, Math.min(STRANKA_RADKU, Math.floor((limit * STRANKA_ZNAKU) / Math.max(znaku, 1))));
+    limit = Math.max(1, Math.min(STRANKA_RADKU, limit * RUST_STRANKY, Math.floor((limit * STRANKA_ZNAKU) / Math.max(znaku, 1))));
   }
 }
 

@@ -74,10 +74,16 @@ d1-zalohy/                         bucket (EEUR)
   nočních pokusech. Na osobním účtu žádná taková databáze není. Záloha dotazy není snímek jednoho
   okamžiku, patří sem proto jen databáze bez cizích klíčů nebo bez nočních zápisů. Řádek zapsaný
   během zálohy by jinak mohl odkazovat na řádek, který v ní chybí, a import by neprošel.
+- **Paměť Workeru (128 MB):** záloha dotazy drží v paměti jen jednu stránku (nejvýš 50 000 řádků
+  a kolem 2 milionů znaků hodnot, odpověď API obvykle do 4 MB) a do proudu ji posílá po kusech
+  kolem 1 MB. Velikost stránky se odhaduje z předchozí, počet řádků proto roste nejvýš
+  čtyřnásobně a odpověď větší než 6 MB se načte znovu s osminou řádků. Na PLEGI 2. 12. 2026 záloha
+  k2-tas-db přetekla paměť na 158 MB a Cloudflare běh ukončil: v tabulce `zmeny_promennych` je po
+  krátkých řádcích shluk tisíce řádků po 40–80 kB a stránka odhadnutá z předchozích měla 45 MB.
 - Záloha dotazy stránkuje podle klíče (rowid, u tabulek WITHOUT ROWID primární klíč), každá
-  stránka tak čte jen svoje řádky. Dotaz, který se zasekne nebo skončí chybou sítě či serveru, se
-  dvakrát zopakuje. API občas odpoví až po desítkách sekund nebo vrátí „internal error“. Chyba
-  SQL se neopakuje.
+  stránka tak čte jen svoje řádky. Dotaz, který se zasekne nebo skončí chybou sítě, serveru či
+  přetížení (HTTP 429), se zkusí znovu po 1, 2, 4 a 8 s. API občas odpoví až po desítkách sekund
+  nebo vrátí „internal error“. Chyba SQL se neopakuje.
 - Když D1 zruší export, je v chybě i počet dotazů na průběh a nejdelší odpověď. Dlouhá odpověď
   znamená zdržení u nás nebo v API, samé krátké odpovědi zrušení v D1.
 

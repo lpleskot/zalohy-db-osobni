@@ -14,6 +14,11 @@ export const PRUBEH_KLIC = '_prubeh.json';
 /* Cron smí běžet 15 min, pak ho Cloudflare bez varování ukončí. Záloha, která do té doby
    nedoběhne, se proto přeruší sama a běh stihne zapsat stav a poslat e-mail. */
 const CAS_BEHU_MS = 14 * 60_000;
+/* Největší odpověď na dotaz do databáze, kterou záloha dotazy načte. Text odpovědi a z něj
+   rozparsované řádky zaberou v paměti zhruba čtyřnásobek, větší stránka se proto načte znovu
+   s méně řádky (src/dotazy.js). Běžná stránka má do 4 MB, v k2-tas-db ale jedna měla 45 MB
+   a 2. 12. 2026 s ní záloha přetekla paměť Workeru (158 MB ze 128 MB). */
+const MAX_ODPOVED = 6_000_000;
 /* U chyby velké databáze se připíše i její velikost — příčinou bývá ona. U částečné zálohy ne,
    ta na velikosti databáze nezávisí. */
 const VELKA_DB = 1e9;
@@ -50,7 +55,33 @@ function castecna(env, nazev) {
   return { bezDat, ...(maxGzMB > 0 && { maxGz: maxGzMB * 1e6 }) };
 }
 
-async function cfApi(env, cesta, telo, konecBehu) {
+/* JSON odpovědi nejvýš `maxBajtu` bajtů. Čte se po kusech a při překročení se čtení zastaví,
+   takže se velká odpověď do paměti vůbec nenačte; chyba má `prilisVelka`. Kusy se před
+   parsováním uvolní, v paměti je tak naráz jen celý text a řádky z něj. */
+async function jsonNejvys(res, maxBajtu) {
+  if (!res.body) return null;
+  const ctenar = res.body.getReader();
+  const dekoder = new TextDecoder();
+  const casti = [];
+  let bajtu = 0;
+  for (;;) {
+    const { done, value } = await ctenar.read();
+    if (done) break;
+    bajtu += value.byteLength;
+    if (bajtu > maxBajtu) {
+      await ctenar.cancel().catch(() => {});
+      const mb = String(maxBajtu / 1e6).replace('.', ',');
+      throw Object.assign(new Error(`Odpověď API je větší než ${mb} MB.`), { prilisVelka: true });
+    }
+    casti.push(dekoder.decode(value, { stream: true }));
+  }
+  casti.push(dekoder.decode());
+  const text = casti.join('');
+  casti.length = 0;
+  return JSON.parse(text);
+}
+
+async function cfApi(env, cesta, telo, konecBehu, maxBajtu) {
   const res = await fetch(`${API}/accounts/${env.CF_ACCOUNT_ID}${cesta}`, {
     method: telo === undefined ? 'GET' : 'POST',
     headers: {
@@ -61,7 +92,10 @@ async function cfApi(env, cesta, telo, konecBehu) {
     /* zaseknuté API nesmí držet běh až do limitu cronu */
     signal: sLimitem(konecBehu, 30_000),
   });
-  const data = await res.json().catch(() => null);
+  const data = await (maxBajtu ? jsonNejvys(res, maxBajtu) : res.json()).catch((err) => {
+    if (err?.prilisVelka) throw err;
+    return null;
+  });
   if (!res.ok || !data?.success) {
     throw Object.assign(new Error(data?.errors?.[0]?.message ?? `Cloudflare API: HTTP ${res.status}`), { status: res.status });
   }
@@ -111,19 +145,22 @@ async function exportuj(env, uuid, { pauzaMs = 1000, maxMs = 10 * 60_000, konecB
   }
 }
 
-/* Jeden dotaz přes API (/query); vrací řádky jako objekty. Čtení se dvakrát zopakuje, když se
-   zasekne nebo skončí chybou sítě či serveru: API občas odpoví až po desítkách sekund (45 s při
-   zkoušce zálohy k2-tas-db 1. 12. 2026, v D1 přitom dotaz trval desetinu sekundy). Chyba SQL
-   (HTTP 4xx) se neopakuje, dopadla by stejně. */
-async function cfDotaz(env, uuid, sql, params = [], { konecBehu, pauzaMs = 1000 } = {}) {
+/* Jeden dotaz přes API (/query); vrací řádky jako objekty. Když se zasekne nebo skončí chybou
+   sítě, serveru či přetížení (429), zkusí se znovu po 1, 2, 4 a 8 s: API občas odpoví až po
+   desítkách sekund (45 s při zkoušce zálohy k2-tas-db 1. 12. 2026, v D1 přitom dotaz trval
+   desetinu sekundy) a 2. 12. 2026 v 7:05 vrátilo k2-tas-db třikrát za sebou během 3 s HTTP 429
+   „internal error“, za chvíli už dotazy procházely. Chyba SQL (HTTP 4xx) se neopakuje, dopadla
+   by stejně, a stejně tak odpověď přes `maxOdpoved` — tu záloha dotazy načte znovu po menší
+   stránce. */
+async function cfDotaz(env, uuid, sql, params = [], { konecBehu, pauzaMs = 1000, maxOdpoved = MAX_ODPOVED } = {}) {
   for (let pokus = 1; ; pokus++) {
     try {
-      const { result } = await cfApi(env, `/d1/database/${uuid}/query`, { sql, params }, konecBehu);
+      const { result } = await cfApi(env, `/d1/database/${uuid}/query`, { sql, params }, konecBehu, maxOdpoved);
       return result?.[0]?.results ?? [];
     } catch (err) {
-      const docasna = !(err?.status >= 400 && err.status < 500 && err.status !== 429);
-      if (pokus >= 3 || !docasna || konecBehu?.aborted) throw err;
-      await new Promise((hotovo) => setTimeout(hotovo, pauzaMs * pokus));
+      const docasna = !err?.prilisVelka && !(err?.status >= 400 && err.status < 500 && err.status !== 429);
+      if (pokus >= 5 || !docasna || konecBehu?.aborted) throw err;
+      await new Promise((hotovo) => setTimeout(hotovo, pauzaMs * 2 ** (pokus - 1)));
     }
   }
 }
@@ -251,9 +288,10 @@ export async function zapisChybuBehu(env, ted, chyba) {
    vyjmenované databáze. Databáze jdou od nejmenší, takže velká databáze, která se do běhu
    nevejde, nezdrží ostatní. Částečná záloha je malá i u velké databáze, jde proto mezi první.
    Po `limitMs` se další záloha nezačne a rozpracovaná se po `casMs` přeruší (cron má limit
-   15 min) — zbytek dorovná další noční pokus. `nadLimitem`: dnešní částečné zálohy větší než
-   jejich `maxGz` (nejspíš v databázi přibyla velká tabulka). */
-export async function zalohujVse(env, { ted = new Date(), znovu = false, jen, pauzaMs, limitMs = 12 * 60_000, casMs = CAS_BEHU_MS } = {}) {
+   15 min) — zbytek dorovná další noční pokus. `pauzaMs` a `maxOdpoved` jen pro testy.
+   `nadLimitem`: dnešní částečné zálohy větší než jejich `maxGz` (nejspíš v databázi přibyla
+   velká tabulka). */
+export async function zalohujVse(env, { ted = new Date(), znovu = false, jen, pauzaMs, maxOdpoved, limitMs = 12 * 60_000, casMs = CAS_BEHU_MS } = {}) {
   if (!env.CF_API_TOKEN || !env.CF_ACCOUNT_ID) throw new Error('Chybí CF_API_TOKEN (secret) nebo CF_ACCOUNT_ID (var).');
   const zacatek = Date.now();
   const konecBehu = AbortSignal.timeout(casMs);
@@ -281,7 +319,7 @@ export async function zalohujVse(env, { ted = new Date(), znovu = false, jen, pa
     }
     await ulozJson(env, PRUBEH_KLIC, { ...prubeh, zpracovava: { db: db.name, od: new Date().toISOString() } });
     try {
-      const zaloha = await zalohujDatabazi(env, db, klic, { pauzaMs, konecBehu, castecna: nastaveni });
+      const zaloha = await zalohujDatabazi(env, db, klic, { pauzaMs, maxOdpoved, konecBehu, castecna: nastaveni });
       const smazano = await uklid(env, db.name, dnes);
       vysledky.push({ db: db.name, ok: true, klic, ...zaloha, smazano });
     } catch (err) {

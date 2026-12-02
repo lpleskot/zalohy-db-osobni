@@ -16,10 +16,11 @@ export default defineConfig({
           ZALOHA_DOTAZY: [],
         },
         /* Zdroj: databáze, kterou podvržené API čte (s fulltextem / částečná záloha / odkaz na
-           později založenou tabulku / velká databáze); cíl: obnova ze zálohy. */
+           později založenou tabulku / velká databáze / kusy proudu / limit odpovědi); cíl:
+           obnova ze zálohy. */
         d1Databases: [
           'ZDROJ', 'CIL', 'ZDROJ_CASTECNA', 'CIL_CASTECNA', 'ZDROJ_PORADI', 'CIL_PORADI', 'CIL_SKRIPT', 'CIL_PRESKLADANA',
-          'ZDROJ_SIROKA', 'CIL_SIROKA', 'ZDROJ_VELKA', 'CIL_VELKA',
+          'ZDROJ_SIROKA', 'CIL_SIROKA', 'ZDROJ_VELKA', 'CIL_VELKA', 'ZDROJ_KUSY', 'ZDROJ_LIMIT', 'CIL_LIMIT', 'ZDROJ_OBRI',
         ],
       },
     }),
